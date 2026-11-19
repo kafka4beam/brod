@@ -31,6 +31,7 @@
         , get_transactional_coordinator/2
         , get_leader_connection/3
         , get_leader_connection_and_epoch/3
+        , get_leader_epochs/1
         , get_bootstrap/1
         , get_metadata/2
         , get_metadata_safe/2
@@ -84,6 +85,7 @@
         {consumer, Topic, Partition}).
 -define(TOPIC_METADATA_KEY(Topic),
         {topics, Topic}).
+-define(LEADER_EPOCHS_KEY, leader_epochs).
 -define(PRODUCER(Topic, Partition, Pid),
         {?PRODUCER_KEY(Topic, Partition), Pid}).
 -define(CONSUMER(Topic, Partition, Pid),
@@ -246,6 +248,28 @@ get_leader_connection(Client, Topic, Partition) ->
 get_leader_connection_and_epoch(Client, Topic, Partition) ->
   safe_gen_call(Client, {get_leader_connection, Topic, Partition}, infinity).
 
+%% @private Get the table of leader epochs of the partitions consumed
+%% through this client, see `brod_leader_epochs'.
+-spec get_leader_epochs(client()) ->
+        {ok, brod_leader_epochs:table()} | {error, any()}.
+get_leader_epochs(ClientPid) when is_pid(ClientPid),
+                                  node(ClientPid) =/= node() ->
+  %% The table is local to the client's node
+  {error, remote_client};
+get_leader_epochs(ClientPid) when is_pid(ClientPid) ->
+  %% A client is always registered as its client id, see start_link/3
+  case erlang:process_info(ClientPid, registered_name) of
+    {registered_name, ClientId} -> get_leader_epochs(ClientId);
+    _ -> {error, client_down}
+  end;
+get_leader_epochs(ClientId) when is_atom(ClientId) ->
+  try ets:lookup(?ETS(ClientId), ?LEADER_EPOCHS_KEY) of
+    [{_, Tab}] -> {ok, Tab};
+    [] -> {error, client_down}
+  catch
+    error : badarg -> {error, client_down}
+  end.
+
 -spec get_bootstrap(client()) -> {ok, brod:bootstrap()} | {error, any()}.
 get_bootstrap(Client) ->
   safe_gen_call(Client, get_bootstrap, infinity).
@@ -370,6 +394,7 @@ init({BootstrapEndpoints, ClientId, Config}) ->
   erlang:process_flag(trap_exit, true),
   Tab = ets:new(?ETS(ClientId),
                 [named_table, protected, {read_concurrency, true}]),
+  true = ets:insert(Tab, {?LEADER_EPOCHS_KEY, brod_leader_epochs:new()}),
   {ok, #state{ client_id           = ClientId
              , bootstrap_endpoints = BootstrapEndpoints
              , config              = Config
