@@ -253,7 +253,8 @@ start_link(Bootstrap, Topic, Partition, Config) ->
 %%     fetches with an older leader epoch, so a stale partition leader,
 %%     which has not learned about a newer leader, can not serve the
 %%     fetch requests. Only used as a subscribe option. `-1' if
-%%     unknown</li>
+%%     unknown. Without it, a consumer that keeps its connection from an
+%%     earlier subscription looks up the partition leader again</li>
 %%
 %% </ul>
 %% @end
@@ -454,7 +455,8 @@ handle_call({subscribe, Pid, Options}, _From,
       %% Ensure connection is established before replying this call
       %% because we may need the connection
       %% to resolve begin offset (latest/earliest)
-      case maybe_init_connection(State0) of
+      State1 = maybe_reset_connection_on_subscribe(Options, State0),
+      case maybe_init_connection(State1) of
         {ok, State} ->
           handle_subscribe_call(Pid, Options, State);
         {{error, Reason}, State} ->
@@ -1027,6 +1029,87 @@ handle_batch_leader_epochs(Batches, State0) ->
         end, Batches),
       State
   end.
+
+%% The connection kept from an earlier subscription may be to a stale
+%% leader. The leader epoch of the committed offset, given as a subscribe
+%% option, fences it. Without a committed leader epoch (committed by an
+%% older client, set by a tool, or a broker before Kafka 2.1), look up the
+%% partition leader again, and reconnect if it has moved. If the lookup
+%% fails, keep the connection.
+-spec maybe_reset_connection_on_subscribe(config(), state()) -> state().
+maybe_reset_connection_on_subscribe(_Options,
+                                    #state{connection = ?undef} = State) ->
+  State;
+maybe_reset_connection_on_subscribe(Options, State) ->
+  case leader_epoch_option(Options) < 0 andalso leader_moved(State) of
+    true ->
+      ok = drop_connection(State),
+      State#state{ connection      = ?undef
+                 , connection_mref = ?undef
+                 , last_req_ref    = ?undef
+                 };
+    false ->
+      State
+  end.
+
+%% Whether the partition leader is another broker than the one of the
+%% current connection. False if the lookup fails.
+-spec leader_moved(state()) -> boolean().
+leader_moved(#state{ client_pid = ClientPid
+                   , bootstrap  = ?IGNORE
+                   , topic      = Topic
+                   , partition  = Partition
+                   , connection = Connection
+                   }) ->
+  %% Shared connection: the client returns the one it has to the leader
+  case brod_client:get_leader_connection(ClientPid, Topic, Partition) of
+    {ok, Pid} -> Pid =/= Connection;
+    {error, _} -> false
+  end;
+leader_moved(#state{ client_pid = ClientPid
+                   , bootstrap  = ?GET_FROM_CLIENT
+                   } = State) ->
+  case brod_client:get_bootstrap(ClientPid) of
+    {ok, Bootstrap} -> leader_moved(State#state{bootstrap = Bootstrap});
+    {error, _} -> false
+  end;
+leader_moved(#state{ bootstrap  = Bootstrap
+                   , topic      = Topic
+                   , partition  = Partition
+                   , connection = Connection
+                   }) ->
+  case kpro_connection:get_endpoint(Connection) of
+    {ok, {Host, Port}} ->
+      case lookup_leader(Bootstrap, Topic, Partition) of
+        {ok, {LeaderHost, LeaderPort}} ->
+          LeaderPort =/= Port orelse host_str(LeaderHost) =/= host_str(Host);
+        {error, _} ->
+          false
+      end;
+    {error, _} ->
+      %% The connection is down: reconnect
+      true
+  end.
+
+%% Look up the partition leader through a temporary bootstrap connection.
+-spec lookup_leader(brod:bootstrap(), topic(), partition()) ->
+        {ok, kpro:endpoint()} | {error, any()}.
+lookup_leader(Endpoints, Topic, Partition) when is_list(Endpoints) ->
+  lookup_leader({Endpoints, []}, Topic, Partition);
+lookup_leader({Endpoints, ConnCfg}, Topic, Partition) ->
+  #{timeout := Timeout} = brod_utils:kpro_connection_options(ConnCfg),
+  Discover =
+    fun(Conn) ->
+        kpro:discover_partition_leader(Conn, Topic, Partition, Timeout)
+    end,
+  try
+    kpro_brokers:with_connection(Endpoints, ConnCfg, Discover)
+  catch
+    throw:Reason -> {error, Reason}
+  end.
+
+host_str(Host) when is_binary(Host) -> binary_to_list(Host);
+host_str(Host) -> Host.
 
 %% The `leader_epoch' subscribe option, -1 if not given or invalid
 -spec leader_epoch_option(config()) -> kpro:leader_epoch().

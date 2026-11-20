@@ -55,6 +55,8 @@
         , t_fenced_leader_epoch_own_conn/1
         , t_stale_leader_shared_conn/1
         , t_stale_leader_own_conn/1
+        , t_resubscribe_without_committed_leader_epoch/1
+        , t_resubscribe_without_committed_leader_epoch_shared_conn/1
         ]).
 
 %% logger handler callback
@@ -1212,6 +1214,90 @@ t_stale_leader_own_conn(kafka_version_match) ->
   can_move_leader();
 t_stale_leader_own_conn(Config) when is_list(Config) ->
   stale_leader(Config, false).
+
+%% @doc A consumer keeps its connection across subscriptions.
+%% Without a committed leader epoch to fence a stale leader with,
+%% it looks up the partition leader again on subscribe, and reconnects
+%% if the leader has moved.
+t_resubscribe_without_committed_leader_epoch(Config) when is_list(Config) ->
+  Client = ?config(client),
+  {Topic, [Offset | _]} = prepare_leader_epoch_topic(Client),
+  ConsumerPid = start_consumer(Client, Topic, false, Offset),
+  ResubscribeWith =
+    fun(Options) ->
+        ok = brod_consumer:unsubscribe(ConsumerPid, self()),
+        ok = brod_consumer:subscribe(ConsumerPid, self(),
+                                     [{begin_offset, Offset} | Options]),
+        brod_consumer:get_connection(ConsumerPid)
+    end,
+  Resubscribe = fun() -> ResubscribeWith([]) end,
+  Conn1 = brod_consumer:get_connection(ConsumerPid),
+  meck:new(kpro, [passthrough, no_link]),
+  try
+    %% no committed leader epoch, the leader has not moved:
+    %% the connection is kept
+    ?assertEqual(Conn1, Resubscribe()),
+    ?assertEqual(1, meck:num_calls(kpro, discover_partition_leader, '_')),
+    %% the lookup fails: the connection is kept
+    meck:expect(kpro, discover_partition_leader,
+                fun(_, _, _, _) -> {error, timeout} end),
+    ?assertEqual(Conn1, Resubscribe()),
+    %% the leader has moved: a new connection to the leader
+    meck:expect(kpro, discover_partition_leader,
+                fun(_, _, _, _) -> {ok, {<<"moved.example">>, 9092}} end),
+    Mref = erlang:monitor(process, Conn1),
+    Conn2 = Resubscribe(),
+    ?assert(is_pid(Conn2)),
+    ?assertNotEqual(Conn1, Conn2),
+    %% the old connection, owned by the consumer, is closed
+    ?WAIT({'DOWN', Mref, process, Conn1, _}, ok),
+    %% committed leader epoch known: no lookup, the connection is kept
+    LeaderEpoch = max(0, leader_epoch(Client, Topic)),
+    meck:reset(kpro),
+    ?assertEqual(Conn2,
+                 ResubscribeWith([{leader_epoch, LeaderEpoch}])),
+    ?assertEqual(0, meck:num_calls(kpro, discover_partition_leader, '_'))
+  after
+    meck:unload(kpro)
+  end,
+  ok = brod_consumer:stop(ConsumerPid).
+
+%% @doc Same as t_resubscribe_without_committed_leader_epoch, but the
+%% consumer uses the client's connection to the leader.
+t_resubscribe_without_committed_leader_epoch_shared_conn(Config)
+  when is_list(Config) ->
+  Client = ?config(client),
+  {Topic, [Offset | _]} = prepare_leader_epoch_topic(Client),
+  ConsumerPid = start_consumer(Client, Topic, true, Offset),
+  ResubscribeWith =
+    fun(Options) ->
+        ok = brod_consumer:unsubscribe(ConsumerPid, self()),
+        ok = brod_consumer:subscribe(ConsumerPid, self(),
+                                     [{begin_offset, Offset} | Options]),
+        brod_consumer:get_connection(ConsumerPid)
+    end,
+  Resubscribe = fun() -> ResubscribeWith([]) end,
+  Conn = brod_consumer:get_connection(ConsumerPid),
+  ?assert(is_pid(Conn)),
+  meck:new(brod_client, [passthrough, no_link]),
+  try
+    %% no committed leader epoch, the leader has not moved:
+    %% the connection is kept
+    ?assertEqual(Conn, Resubscribe()),
+    ?assertEqual(1, meck:num_calls(brod_client, get_leader_connection, '_')),
+    %% the lookup fails: the connection is kept
+    meck:expect(brod_client, get_leader_connection,
+                fun(_, _, _) -> {error, timeout} end),
+    ?assertEqual(Conn, Resubscribe()),
+    %% committed leader epoch known: no lookup, the connection is kept
+    LeaderEpoch = max(0, leader_epoch(Client, Topic)),
+    meck:reset(brod_client),
+    ?assertEqual(Conn, ResubscribeWith([{leader_epoch, LeaderEpoch}])),
+    ?assertEqual(0, meck:num_calls(brod_client, get_leader_connection, '_'))
+  after
+    meck:unload(brod_client)
+  end,
+  ok = brod_consumer:stop(ConsumerPid).
 
 stale_leader(Config, ShareConn) ->
   ct:timetrap({seconds, 60}),
