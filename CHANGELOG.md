@@ -1,9 +1,9 @@
 # Changelog
 
 - 4.8.0
-  - Requires the next `kafka_protocol` release (KIP-320 support:
-    `kpro:connect_partition_leader_with_epoch/4,5`, `leader_epoch` in batch
-    meta, `offset_fetch` up to v6). TODO: pin it in `rebar.config`.
+  - Pin `kafka_protocol-4.3.9` (previous version 4.3.6), for KIP-320
+    support: `kpro:connect_partition_leader_with_epoch/4,5`, `leader_epoch`
+    in batch meta, `offset_fetch` up to v6.
   - `brod_consumer` sends the partition leader epoch in Fetch requests
     (KIP-320), so a broker that still acts as leader after the controller
     has moved leadership away from it no longer serves the consumer.
