@@ -506,6 +506,27 @@ code_change(_OldVsn, State, _Extra) ->
 
 %%%_* Internal Functions =======================================================
 
+%% Stop using the current connection. A monitored connection is shared
+%% (owned by brod_client) and may still be used by other partition
+%% consumers: only demonitor it. A linked connection is owned by this
+%% consumer and used by no one else: kill it, instead of leaving it open
+%% until Kafka closes the idle socket.
+drop_connection(#state{connection = Pid, connection_mref = ?undef})
+  when is_pid(Pid) ->
+  unlink(Pid),
+  exit(Pid, kill),
+  %% An 'EXIT' that arrived before the unlink
+  receive
+    {'EXIT', Pid, _} -> ok
+  after 0 ->
+    ok
+  end;
+drop_connection(#state{connection_mref = Mref}) when is_reference(Mref) ->
+  erlang:demonitor(Mref),
+  ok;
+drop_connection(#state{}) ->
+  ok.
+
 handle_conn_down(State0) ->
   State = State0#state{connection = ?undef, connection_mref = ?undef},
   ok = maybe_send_init_connection(State),
@@ -681,18 +702,13 @@ handle_fetch_error(#kafka_fetch_error{error_code = ErrorCode} = Error,
                    #state{ topic           = Topic
                          , partition       = Partition
                          , subscriber      = Subscriber
-                         , connection_mref = MRef
                          } = State) ->
   case err_op(ErrorCode) of
     reset_connection ->
       ?BROD_LOG_INFO("Fetch error ~s-~p: ~p",
                      [Topic, Partition, ErrorCode]),
-      %% The current connection in use is not connected to the partition leader,
-      %% so we dereference and demonitor the connection pid, but leave it alive,
-      %% Can not kill it because it might be shared with other partition workers
-      %% Worst case scenario, kafka will close the connection after it
-      %% idles for a few minutes.
-      is_reference(MRef) andalso erlang:demonitor(MRef),
+      %% The current connection is not connected to the partition leader.
+      ok = drop_connection(State),
       NewState = State#state{ connection = ?undef
                             , connection_mref = ?undef
                             },

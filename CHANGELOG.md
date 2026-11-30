@@ -1,5 +1,12 @@
 # Changelog
 
+- 4.7.2
+  - `brod_consumer` kills a connection it owns (`share_leader_conn = false`,
+    the default) when it looks up the partition leader again after a fetch
+    error such as `not_leader_for_partition`. Before, the old connection
+    stayed open until Kafka closed the idle socket, and the consumer then
+    logged `got unexpected info: {'EXIT', Pid, {shutdown, tcp_closed}}`.
+
 - 4.7.1
   - Close `brod_client`'s metadata connection when a request on it times
     out, so the next call opens a new one. Before, every later call reused
