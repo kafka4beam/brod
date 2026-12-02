@@ -792,10 +792,7 @@ consumer_leader_migration(Config, ConsumerConfig) ->
   ok = brod:start_producer(Client, Topic, []),
   StartConsumer =
     fun(Partition) ->
-        {ok, Pid} = brod_consumer:start_link(whereis(Client), Topic,
-                                             Partition, ConsumerConfig),
-        ok = brod_consumer:subscribe(Pid, self(), [{begin_offset, latest}]),
-        Pid
+        start_subscribed_consumer(Client, Topic, Partition, ConsumerConfig, 10)
     end,
   Endpoint = fun(Conn) ->
                  {ok, Ep} = kpro_connection:get_endpoint(Conn),
@@ -1156,6 +1153,24 @@ retry(F, Seconds) ->
       retry(F, Seconds - 1);
     Value ->
       Value
+  end.
+
+%% The topic setup moves partition leaders. Right after that, the first
+%% leader lookup may still reach the old leader, and resolving the begin
+%% offset fails with not_leader_for_partition. Start the consumer again.
+start_subscribed_consumer(Client, Topic, Partition, ConsumerConfig, Retries) ->
+  {ok, Pid} = brod_consumer:start_link(whereis(Client), Topic,
+                                       Partition, ConsumerConfig),
+  case brod_consumer:subscribe(Pid, self(), [{begin_offset, latest}]) of
+    ok ->
+      Pid;
+    {error, _Reason} when Retries > 0 ->
+      ok = brod_consumer:stop(Pid),
+      timer:sleep(1000),
+      start_subscribed_consumer(Client, Topic, Partition, ConsumerConfig,
+                                Retries - 1);
+    {error, Reason} ->
+      error({subscribe_failed, Topic, Partition, Reason})
   end.
 
 wait_for_consumer_connection(Consumer, OldConn) ->
