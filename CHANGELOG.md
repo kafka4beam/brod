@@ -1,5 +1,16 @@
 # Changelog
 
+- 4.7.2
+  - Pin `kafka_protocol-4.3.10` (previous version 4.3.6). This brings:
+    - Support for IPv6 broker addresses (4.3.7).
+    - SASL reauthentication fixes: concurrent in-flight requests are restored
+      after reauthentication, and the reauthentication delay follows the
+      session lifetime the broker reports (4.3.8).
+    - SSL option `{server_name_indication, none}` or
+      `{server_name_indication, disable}` is passed to `ssl` as
+      `{server_name_indication, disable}`, so no SNI is sent. With `disable`,
+      `ssl` also skips the host name check of the broker certificate (4.3.10).
+
 - 4.7.1
   - Close `brod_client`'s metadata connection when a request on it times
     out, so the next call opens a new one. Before, every later call reused
