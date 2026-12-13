@@ -21,6 +21,7 @@
 -export([ ack/5
         , commit_offsets/1
         , commit_offsets/2
+        , commit_offsets_async/1
         , start_link/6
         , update_topics/2
         , stop/1
@@ -355,6 +356,19 @@ commit_offsets(CoordinatorPid, Offsets0) ->
       {error, timeout}
   end.
 
+%% @doc Request a commit of the collected (acked) offsets without waiting.
+%%
+%% A group member should use this instead of {@link commit_offsets/1} from its
+%% own process. The coordinator may be waiting for the member in
+%% `assignments_revoked/1', and a blocking call would then time out.
+%% If the request arrives during that revocation, acks sent before it are
+%% committed when the revoke callback returns, before the coordinator
+%% rejoins the group. If the coordinator is out of the group, the request is
+%% dropped and the acks wait for the next periodic commit after it joins again.
+-spec commit_offsets_async(pid()) -> ok.
+commit_offsets_async(CoordinatorPid) ->
+  gen_server:cast(CoordinatorPid, commit_offsets).
+
 %% @doc Update the list of topics the brod_group_coordinator follow which
 %% triggers a join group rebalance
 -spec update_topics(pid(), [brod:topic()]) -> ok.
@@ -433,16 +447,7 @@ init({Client, GroupId, Topics, Config, CbModule, MemberPid}) ->
 handle_info({ack, GenerationId, Topic, Partition, Offset}, State) ->
   {noreply, handle_ack(State, GenerationId, Topic, Partition, Offset)};
 handle_info(?LO_CMD_COMMIT_OFFSETS, #state{is_in_group = true} = State) ->
-  try
-    {ok, NewState} = do_commit_offsets(State),
-    {noreply, NewState}
-  catch
-    throw : ?fenced_instance_id ->
-      handle_stabilize_result(
-        handle_fencing(State, 0, preparation_required));
-    throw : Reason ->
-      handle_stabilize_result(stabilize(State, 0, Reason))
-  end;
+  handle_commit_offsets(State, fun(_Result) -> ok end);
 handle_info(?LO_CMD_STABILIZE_PREPARED(N, _Reason),
             #state{max_rejoin_attempts = Max} = State) when N >= Max ->
   {stop, max_rejoin_attempts, State};
@@ -510,21 +515,17 @@ handle_info(_Info, #state{} = State) ->
   {noreply, State}.
 
 handle_call({commit_offsets, ExtraOffsets}, From, State) ->
-  case commit_requested_offsets(State, ExtraOffsets) of
-    {ok, CommittedState} ->
-      {ok, NewState} = start_offset_commit_timer(CommittedState),
-      {reply, ok, NewState};
-    {{error, ?fenced_instance_id} = Error, NewState} ->
-      gen_server:reply(From, Error),
-      handle_stabilize_result(
-        handle_fencing(NewState, 0, preparation_required));
-    {{error, Reason} = Error, NewState} ->
-      gen_server:reply(From, Error),
-      handle_stabilize_result(stabilize(NewState, 0, Reason))
-  end;
+  Offsets = merge_acked_offsets(State#state.acked_offsets, ExtraOffsets),
+  handle_commit_offsets(State#state{acked_offsets = Offsets},
+                        fun(Result) -> gen_server:reply(From, Result) end);
 handle_call(Call, _From, State) ->
   {reply, {error, {unknown_call, Call}}, State}.
 
+handle_cast(commit_offsets, #state{is_in_group = false} = State) ->
+  %% Rejoin is pending. The next periodic commit after rejoining covers these acks.
+  {noreply, State};
+handle_cast(commit_offsets, State) ->
+  handle_commit_offsets(State, fun(_Result) -> ok end);
 handle_cast({update_topics, Topics}, State) ->
   NewState0 = State#state{ topics = Topics},
   handle_stabilize_result(stabilize(NewState0, 0, topics));
@@ -608,22 +609,34 @@ is_already_connected(#state{connection = Conn}, {Host, Port}) ->
   iolist_to_binary(Host0) =:= iolist_to_binary(Host) andalso
   Port0 =:= Port.
 
+handle_commit_offsets(State, Reply) ->
+  try
+    {ok, NewState} = do_commit_offsets(State),
+    Reply(ok),
+    {noreply, NewState}
+  catch
+    throw : ?fenced_instance_id ->
+      Reply({error, ?fenced_instance_id}),
+      handle_stabilize_result(
+        handle_fencing(State, 0, preparation_required));
+    throw : Reason ->
+      Reply({error, Reason}),
+      handle_stabilize_result(stabilize(State, 0, Reason))
+  end.
+
 -spec stabilize(state(), integer(), any()) ->
         {ok, state()} | {stop, fenced_instance_id, state()}.
 stabilize(State, AttemptNo, Reason) ->
   stabilize(State, AttemptNo, Reason, preparation_required).
 
 stabilize(State, AttemptNo, Reason, Preparation) ->
+  #state{rejoin_delay_seconds = RejoinDelaySeconds} = State,
   Reason =/= ?undef andalso
     log(State, info, "re-joining group, reason:~p", [Reason]),
 
-  case maybe_prepare_for_stabilization(State, AttemptNo, Preparation) of
-    {State1, true} -> handle_fencing(State1, AttemptNo, prepared);
-    {State1, false} -> stabilize_prepared(State1, AttemptNo, Reason)
-  end.
-
-stabilize_prepared(State1, AttemptNo, Reason) ->
-  #state{rejoin_delay_seconds = RejoinDelaySeconds} = State1,
+  %% 1-2. Stop periodic commits, revoke current assignments, and collect
+  %% final acknowledgements once per stabilization cycle.
+  State1 = maybe_prepare_for_stabilization(State, AttemptNo, Preparation),
 
   %% 3. try to commit current offsets before re-joinning the group.
   %%    try only on the first re-join attempt
@@ -682,55 +695,19 @@ continue_stabilization({ok, State2}, AttemptNo, Reason,
 maybe_prepare_for_stabilization(State, 0, preparation_required) ->
   prepare_for_stabilization(State);
 maybe_prepare_for_stabilization(State, _AttemptNo, _Preparation) ->
-  {State, false}.
+  State.
 
 prepare_for_stabilization(
-  #state{offset_commit_timer = Timer} = State0
+  #state{ member_module       = MemberModule
+        , member_pid          = MemberPid
+        , offset_commit_timer = Timer
+        } = State0
 ) ->
   is_reference(Timer) andalso erlang:cancel_timer(Timer),
-  {State, Fenced} = revoke_assignments(State0#state{offset_commit_timer = ?undef}),
+  ?CALL_MEMBER(MemberPid, MemberModule:assignments_revoked(MemberPid)),
   %% Some members wait for in-flight messages before returning from the revoke
   %% callback. Collect their final acknowledgements after the callback returns.
-  {receive_pending_acks(State), Fenced}.
-
-revoke_assignments(#state{member_module = Module, member_pid = Member} = State) ->
-  {module, Module} = code:ensure_loaded(Module),
-  case erlang:function_exported(Module, assignments_revoked_async, 1) of
-    false ->
-      ?CALL_MEMBER(Member, Module:assignments_revoked(Member)),
-      {State, false};
-    true ->
-      Ref = ?CALL_MEMBER(Member, Module:assignments_revoked_async(Member)),
-      await_revocation(Ref, State, false)
-  end.
-
-await_revocation(Ref, State, Fenced) ->
-  receive
-    {[alias | Ref], _Reply} = Response ->
-      finish_revocation(Response, Ref, State, Fenced);
-    {'DOWN', Ref, process, _Member, _Reason} = Response ->
-      finish_revocation(Response, Ref, State, Fenced);
-    {ack, GenerationId, Topic, Partition, Offset} ->
-      NewState = handle_ack(State, GenerationId, Topic, Partition, Offset),
-      await_revocation(Ref, NewState, Fenced);
-    {'$gen_call', From, {commit_offsets, ExtraOffsets}} when Fenced =:= true ->
-      Offsets = merge_acked_offsets(State#state.acked_offsets, ExtraOffsets),
-      gen_server:reply(From, {error, ?fenced_instance_id}),
-      await_revocation(Ref, State#state{acked_offsets = Offsets}, true);
-    {'$gen_call', From, {commit_offsets, ExtraOffsets}} ->
-      %% Other commit errors retain offsets for the post-revocation commit attempt.
-      {Result, NewState} = commit_requested_offsets(State, ExtraOffsets),
-      gen_server:reply(From, Result),
-      NewFenced = Result =:= {error, ?fenced_instance_id},
-      await_revocation(Ref, NewState, NewFenced)
-  end.
-
-finish_revocation(Response, Ref, State, Fenced) ->
-  ?CALL_MEMBER(State#state.member_pid,
-    case gen_server:check_response(Response, Ref) of
-      {reply, _} -> {State, Fenced};
-      {error, {Failure, Member}} -> exit({Failure, {revocation, Member}})
-    end).
+  receive_pending_acks(State0#state{offset_commit_timer = ?undef}).
 
 is_commit_possible(?illegal_generation) -> false;
 is_commit_possible(?unknown_member_id) -> false;
@@ -745,8 +722,11 @@ handle_fencing(#state{fenced_member_action = stop} = State,
   stop_after_fencing(State, Preparation).
 
 retry_after_fencing(State0, AttemptNo, Preparation) ->
-  {State1, _Fenced} =
-    maybe_prepare_for_stabilization(State0, 0, Preparation),
+  State1 =
+    case Preparation of
+      preparation_required -> prepare_for_stabilization(State0);
+      prepared -> State0
+    end,
   schedule_retry_after_fencing(State1, AttemptNo).
 
 schedule_retry_after_fencing(
@@ -770,8 +750,11 @@ stop_after_fencing(State, Preparation) ->
       "Static member was fenced by another member using the same "
       "group_instance_id; check for duplicate group member configuration. "
       "Stopping group coordinator.", []),
-  {PreparedState, _Fenced} =
-    maybe_prepare_for_stabilization(State, 0, Preparation),
+  PreparedState =
+    case Preparation of
+      preparation_required -> prepare_for_stabilization(State);
+      prepared -> State
+    end,
   {stop, ?fenced_instance_id,
    PreparedState#state{is_in_group = false, hb_ref = ?undef}}.
 
@@ -1000,15 +983,6 @@ try_commit_offsets_before_rejoin(#state{} = State) ->
       end;
     _ : _ ->
       {ok, State}
-  end.
-
-commit_requested_offsets(State, ExtraOffsets) ->
-  Offsets = merge_acked_offsets(State#state.acked_offsets, ExtraOffsets),
-  StateWithOffsets = State#state{acked_offsets = Offsets},
-  try do_commit_offsets_(StateWithOffsets) of
-    {ok, CommittedState} -> {ok, CommittedState}
-  catch
-    throw:Reason -> {{error, Reason}, StateWithOffsets}
   end.
 
 %% Commit collected offsets, stop old commit timer, start new timer.
@@ -1622,307 +1596,68 @@ is_commit_possible_test() ->
   ?assertNot(is_commit_possible(?fenced_instance_id)),
   ?assert(is_commit_possible(?not_coordinator)).
 
-commit_during_revocation_test() ->
-  commit_during_revocation(consumer_managed, ok).
+async_commit_waits_for_rejoin_test() ->
+  State = #state{ is_in_group = false
+                , acked_offsets = [{{<<"topic">>, 0}, 42}]
+                },
+  ?assertEqual({noreply, State}, handle_cast(commit_offsets, State)).
 
-kafka_commit_during_revocation_test() ->
+async_commit_test() ->
   meck:new(brod_kafka_request, [passthrough]),
   meck:new(brod_utils, [passthrough]),
   try
     meck:expect(brod_kafka_request, offset_commit,
-                fun(_, Body) ->
-                  [Topic] = proplists:get_value(topics, Body),
-                  [Partition] = proplists:get_value(partitions, Topic),
-                  ?assertEqual(<<"group">>, proplists:get_value(group_id, Body)),
-                  ?assertEqual(1, proplists:get_value(generation_id, Body)),
-                  ?assertEqual(<<"topic">>, proplists:get_value(name, Topic)),
-                  ?assertEqual(0, proplists:get_value(partition_index, Partition)),
-                  ?assertEqual(43, proplists:get_value(committed_offset, Partition)),
-                  test_commit_request
-                end),
+                fun(_, _) -> commit_request end),
     meck:expect(brod_utils, request_sync,
-                fun(_, test_commit_request, _) ->
-                  successful_commit_response()
+                fun(_, commit_request, _) ->
+                  {ok, [{topics, [[{partitions, [[{error_code, no_error}]]}]]}]}
                 end),
-    commit_during_revocation(commit_to_kafka_v2, ok, ?undef, self()),
-    ?assertEqual(1, meck:num_calls(brod_utils, request_sync, ['_', '_', '_'])),
-    ?assert(meck:validate(brod_kafka_request))
-  after
-    meck:unload(brod_utils),
-    meck:unload(brod_kafka_request)
-  end.
-
-revocation_exception_test_() ->
-  [?_test(revocation_exception(Class)) || Class <- [error, throw, exit]].
-
-revocation_exception(Class) ->
-  MemberModule = brod_group_member_commit_test_stub,
-  meck:new(MemberModule, [non_strict]),
-  meck:expect(MemberModule, assignments_revoked,
-              fun(_) -> erlang:raise(Class, revocation_failed, []) end),
-  try
-    State = #state{member_module = MemberModule, member_pid = self()},
-    Result = revocation_result(State),
-    ?assertEqual({Class, revocation_failed}, Result)
-  after
-    meck:unload(MemberModule)
-  end.
-
-revocation_result(State) ->
-  try prepare_for_stabilization(State) of
-    _ -> unexpected_success
-  catch
-    Class:Reason -> {Class, Reason}
-  end.
-
-sync_only_revocation_callback_context_test() ->
-  Parent = self(),
-  MemberModule = brod_group_member_context_test_stub,
-  meck:new(MemberModule, [non_strict]),
-  meck:expect(MemberModule, assignments_revoked,
-              fun(_) ->
-                Parent ! {revoking, self()},
-                receive continue -> ok end
-              end),
-  {Coordinator, Ref} = spawn_monitor(fun() ->
-    process_flag(trap_exit, true),
-    State = #state{member_module = MemberModule, member_pid = Parent},
-    Parent ! {prepared, prepare_for_stabilization(State)}
-  end),
-  try
-    ?assertNot(erlang:function_exported(MemberModule, assignments_revoked_async, 1)),
-    receive
-      {revoking, CallbackPid} -> ?assertEqual(Coordinator, CallbackPid)
-    after 1000 ->
-      error(revocation_not_started)
-    end,
-    Coordinator ! continue,
-    receive
-      {prepared, {_State, false}} ->
-        ?assertEqual(1, meck:num_calls(MemberModule, assignments_revoked, ['_']))
-    after 1000 ->
-      error(revocation_did_not_receive_continue)
-    end
-  after
-    exit(Coordinator, kill),
-    erlang:demonitor(Ref, [flush]),
-    meck:unload(MemberModule)
-  end.
-
-commit_error_during_revocation_test() ->
-  commit_during_revocation(commit_to_kafka_v2, {error, {connection_down, noproc}}).
-
-commit_error_retried_after_revocation_test() ->
-  meck:new(brod_kafka_request, [passthrough]),
-  meck:new(brod_utils, [passthrough]),
-  try
-    meck:expect(brod_kafka_request, offset_commit,
-                fun(_, _) -> test_commit_request end),
-    meck:expect(brod_utils, request_sync, 3,
-                meck:seq([{error, request_timed_out}, successful_commit_response()])),
-    State = commit_during_revocation(commit_to_kafka_v2,
-                                     {error, request_timed_out}, ?undef, self()),
-    ?assertEqual(1, meck:num_calls(brod_utils, request_sync, ['_', '_', '_'])),
-    {ok, CommittedState} = try_commit_offsets_before_rejoin(State),
-    erlang:cancel_timer(CommittedState#state.offset_commit_timer),
-    ?assertEqual([], CommittedState#state.acked_offsets),
-    ?assertEqual(2, meck:num_calls(brod_utils, request_sync, ['_', '_', '_']))
-  after
-    meck:unload(brod_utils),
-    meck:unload(brod_kafka_request)
-  end.
-
-successful_commit_response() ->
-  {ok, [{topics, [[{partitions, [[{error_code, no_error}]]}]]}]}.
-
-commit_exit_during_revocation_test() ->
-  MemberModule = brod_group_member_commit_test_stub,
-  meck:new(MemberModule, [non_strict]),
-  meck:new(brod_kafka_request, [passthrough]),
-  meck:new(brod_utils, [passthrough]),
-  try
-    ExitReason = {timeout, {gen_server, call, [broker, request]}},
-    meck:expect(MemberModule, assignments_revoked_async,
-                fun(_) -> make_ref() end),
-    meck:expect(brod_kafka_request, offset_commit,
-                fun(_, _) -> test_commit_request end),
-    meck:expect(brod_utils, request_sync,
-                fun(_, _, _) -> exit(ExitReason) end),
-    State = #state{ member_module = MemberModule
-                  , member_pid = self()
+    State = #state{ groupId = <<"group">>
+                  , generationId = 1
                   , connection = self()
+                  , is_in_group = true
                   , offset_commit_policy = commit_to_kafka_v2
+                  , offset_commit_interval_seconds = 60
+                  , acked_offsets = [{{<<"topic">>, 0}, 42}]
                   },
-    self() ! {'$gen_call', {self(), make_ref()},
-              {commit_offsets, [{{<<"topic">>, 0}, 42}]}},
-    ?assertEqual({exit, ExitReason}, revocation_result(State))
+    {noreply, NewState} = handle_cast(commit_offsets, State),
+    ?assertEqual([], NewState#state.acked_offsets),
+    ?assert(is_reference(NewState#state.offset_commit_timer)),
+    erlang:cancel_timer(NewState#state.offset_commit_timer),
+    ?assertEqual(1, meck:num_calls(brod_utils, request_sync, '_'))
   after
     meck:unload(brod_utils),
-    meck:unload(brod_kafka_request),
-    meck:unload(MemberModule)
+    meck:unload(brod_kafka_request)
   end.
 
-fenced_commit_during_revocation_test_() ->
-  [?_test(fenced_commit_during_revocation(Action)) || Action <- [stop, retry]].
-
-fenced_commit_during_revocation(Action) ->
-  meck:new(brod_kafka_request, [passthrough]),
+async_commit_error_rejoins_test() ->
+  MemberModule = brod_group_member_test_stub,
+  meck:new(MemberModule, [non_strict]),
   meck:new(brod_client, [passthrough]),
   try
-    meck:expect(brod_kafka_request, offset_commit,
-                fun(_, _) -> throw(?fenced_instance_id) end),
+    meck:expect(MemberModule, assignments_revoked, fun(_) -> ok end),
     meck:expect(brod_client, get_group_coordinator,
                 fun(_, _) -> {error, no_broker} end),
-    commit_during_revocation(commit_to_kafka_v2,
-                             {error, ?fenced_instance_id}, Action),
-    ?assertEqual(1, meck:num_calls(brod_kafka_request, offset_commit, ['_', '_'])),
-    ?assertEqual(0, meck:num_calls(brod_client, get_group_coordinator, ['_', '_']))
+    State = #state{ groupId = <<"group">>
+                  , generationId = 1
+                  , member_pid = self()
+                  , member_module = MemberModule
+                  , is_in_group = true
+                  , offset_commit_policy = commit_to_kafka_v2
+                  , rejoin_delay_seconds = 1
+                  , acked_offsets = [{{<<"topic">>, 0}, 42}]
+                  },
+    {noreply, NewState} = handle_cast(commit_offsets, State),
+    ?assertNot(NewState#state.is_in_group),
+    ?assertEqual([{{<<"topic">>, 0}, 42}], NewState#state.acked_offsets),
+    ?assertEqual(1, meck:num_calls(MemberModule, assignments_revoked, ['_'])),
+    receive
+      ?LO_CMD_STABILIZE(1, no_broker) -> ok
+    after 0 ->
+      error(rejoin_not_scheduled)
+    end
   after
     meck:unload(brod_client),
-    meck:unload(brod_kafka_request)
-  end.
-
-commit_during_revocation(Policy, ExpectedResult) ->
-  commit_during_revocation(Policy, ExpectedResult, ?undef).
-
-commit_during_revocation(Policy, ExpectedResult, Action) ->
-  Connection = case Action of ?undef -> ?undef; _ -> self() end,
-  commit_during_revocation(Policy, ExpectedResult, Action, Connection).
-
-commit_during_revocation(Policy, ExpectedResult, Action, Connection) ->
-  Parent = self(),
-  MemberModule = brod_group_member_commit_test_stub,
-  meck:new(MemberModule, [non_strict]),
-  meck:expect(MemberModule, assignments_revoked_async,
-              fun(Pid) -> gen_server:send_request(Pid, revoke) end),
-  Member = spawn(fun() ->
-    receive
-      {commit, Coordinator} ->
-        Coordinator ! {ack, 1, <<"topic">>, 0, 42},
-        Parent ! {commit_result, commit_offsets(Coordinator)},
-        case {Policy, ExpectedResult} of
-          {commit_to_kafka_v2, ok} ->
-            ok = commit_offsets(Coordinator);
-          {_, {error, ?fenced_instance_id}} ->
-            ?assertEqual(ExpectedResult,
-                         commit_offsets(Coordinator, [{{<<"topic">>, 1}, 7}]));
-          _ -> ok
-        end,
-        receive
-          {'$gen_call', From, revoke} ->
-            Coordinator ! {ack, 1, <<"topic">>, 0, 43},
-            gen_server:reply(From, ok)
-        end
-    end
-  end),
-  Coordinator = spawn(fun() ->
-    process_flag(trap_exit, true),
-    receive prepare -> ok end,
-    Timer = erlang:send_after(60000, self(), ?LO_CMD_COMMIT_OFFSETS),
-    State = #state{ member_pid = Member
-                  , member_module = MemberModule
-                  , groupId = <<"group">>
-                  , generationId = 1
-                  , offset_commit_timer = Timer
-                  , offset_commit_policy = Policy
-                  , offset_commit_interval_seconds = 60
-                  , connection = Connection
-                  , fenced_member_action = Action
-                  , rejoin_delay_seconds = 1
-                  , is_in_group = true
-                  , hb_ref = {make_ref(), os:timestamp()}
-                  },
-    {Status, NewState} = case Action of
-      ?undef ->
-        {S, false} = prepare_for_stabilization(State),
-        {prepared, S};
-      _ ->
-        case stabilize(State, 0, ?illegal_generation) of
-          {stop, Reason, S} -> {{stop, Reason}, S};
-          {ok, S} -> {retry, S}
-        end
-    end,
-    Parent ! {prepared, Status, NewState, erlang:read_timer(Timer)}
-  end),
-  try
-    Member ! {commit, Coordinator},
-    Coordinator ! prepare,
-    receive
-      {commit_result, Result} -> ?assertEqual(ExpectedResult, Result)
-    after 1000 ->
-      error(commit_blocked_by_revocation)
-    end,
-    receive
-      {prepared, Status, NewState, TimerStatus} ->
-        ExpectedOffsets = case ExpectedResult of
-          {error, ?fenced_instance_id} -> [{{<<"topic">>, 0}, 43}, {{<<"topic">>, 1}, 7}];
-          _ -> [{{<<"topic">>, 0}, 43}]
-        end,
-        ?assertEqual(ExpectedOffsets, NewState#state.acked_offsets),
-        ?assertEqual(?undef, NewState#state.offset_commit_timer),
-        ?assertEqual(false, TimerStatus),
-        case Action of
-          ?undef -> ?assertEqual(prepared, Status);
-          _ ->
-            ExpectedStatus = case Action of
-              stop -> {stop, ?fenced_instance_id};
-              retry -> retry
-            end,
-            ?assertEqual(ExpectedStatus, Status),
-            ?assertNot(NewState#state.is_in_group),
-            ?assertEqual(?undef, NewState#state.hb_ref)
-        end,
-        ?assertEqual(1, meck:num_calls(MemberModule, assignments_revoked_async, ['_'])),
-        NewState
-    after 1000 ->
-      error(revocation_blocked_by_commit)
-    end
-  after
-    exit(Coordinator, kill),
-    exit(Member, kill),
-    meck:unload(MemberModule)
-  end.
-
-stopping_member_commit_during_revocation_test() ->
-  Parent = self(),
-  MemberModule = brod_group_member_commit_test_stub,
-  meck:new(MemberModule, [non_strict]),
-  meck:expect(MemberModule, assignments_revoked_async,
-              fun(Pid) -> gen_server:send_request(Pid, revoke) end),
-  Member = spawn(fun() ->
-    receive
-      {commit, Coordinator} ->
-        Parent ! {commit_result, commit_offsets(Coordinator)},
-        exit(shutdown)
-    end
-  end),
-  {Coordinator, Ref} = spawn_monitor(fun() ->
-    process_flag(trap_exit, true),
-    receive prepare -> ok end,
-    State = #state{ member_pid = Member
-                  , member_module = MemberModule
-                  , offset_commit_policy = consumer_managed
-                  },
-    prepare_for_stabilization(State)
-  end),
-  try
-    Member ! {commit, Coordinator},
-    Coordinator ! prepare,
-    receive
-      {commit_result, Result} -> ?assertEqual(ok, Result)
-    after 1000 ->
-      error(shutdown_commit_blocked_by_revocation)
-    end,
-    receive
-      {'DOWN', Ref, process, Coordinator, Reason} ->
-        ?assertMatch({shutdown, _}, Reason)
-    after 1000 ->
-      error(revocation_blocked_by_stopping_member)
-    end
-  after
-    exit(Coordinator, kill),
-    erlang:demonitor(Ref, [flush]),
-    exit(Member, kill),
     meck:unload(MemberModule)
   end.
 

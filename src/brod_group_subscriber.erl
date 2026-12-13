@@ -55,7 +55,6 @@
 -export([ get_committed_offsets/2
         , assignments_received/4
         , assignments_revoked/1
-        , assignments_revoked_async/1
         , assign_partitions/3
         , user_data/1
         ]).
@@ -277,11 +276,6 @@ assignments_received(Pid, MemberId, GenerationId, TopicAssignments) ->
 assignments_revoked(Pid) ->
   gen_server:call(Pid, unsubscribe_all_partitions, infinity).
 
-%% @doc Request revocation without waiting; returns a gen_server request ID.
--spec assignments_revoked_async(pid()) -> gen_server:request_id().
-assignments_revoked_async(Pid) ->
-  gen_server:send_request(Pid, unsubscribe_all_partitions).
-
 %% @doc This function is called only when `partition_assignment_strategy'
 %% is set for `callback_implemented' in group config.
 %% @end
@@ -415,7 +409,7 @@ handle_cast({ack, Topic, Partition, Offset, Commit}, State) ->
   NewState = handle_ack(AckRef, State, Commit),
   {noreply, NewState};
 handle_cast(commit_offsets, State) ->
-  ok = brod_group_coordinator:commit_offsets(State#state.coordinator),
+  ok = brod_group_coordinator:commit_offsets_async(State#state.coordinator),
   {noreply, State};
 handle_cast({commit_offset, Topic, Partition, Offset}, State) ->
   #state{ coordinator  = Coordinator
