@@ -35,6 +35,7 @@
         , t_metadata_connection_restart/1
         , t_metadata_connection_timeout/1
         , t_payload_connection_restart/1
+        , t_payload_connection_cool_down/1
         , t_auto_start_producers/1
         , t_auto_start_producer_for_unknown_topic/1
         , t_restart_previous_producers/1
@@ -284,6 +285,30 @@ t_payload_connection_restart(Config) when is_list(Config) ->
   ?WAIT({'DOWN', Mref, process, WriterPid, normal}, ok, 5000),
   ok.
 
+%% The reconnect cool-down counts from when the connection was established.
+%% A connection that was up for longer than the cool-down can be
+%% re-established right after it goes down, for example when the broker
+%% closes it for being idle. One that goes down sooner cannot until the
+%% cool-down has passed since it was established.
+t_payload_connection_cool_down(Config) when is_list(Config) ->
+  Client = ?FUNCTION_NAME,
+  CooldownSecs = 2,
+  ok = start_client(?HOSTS, Client,
+                    [{reconnect_cool_down_seconds, CooldownSecs}]),
+  GetConn = fun() -> brod_client:get_leader_connection(Client, ?TOPIC, 0) end,
+  {ok, Conn1} = GetConn(),
+  %% keep the connection up for longer than the cool-down
+  timer:sleep(timer:seconds(CooldownSecs) + 500),
+  exit(Conn1, kill),
+  %% reconnects right away, well within the cool-down
+  {ok, Conn2} = wait_for_new_connection(GetConn, Conn1, 1000),
+  ?assertNotEqual(Conn1, Conn2),
+  %% this connection goes down within the cool-down,
+  %% so the next attempt is refused until the cool-down has passed
+  exit(Conn2, kill),
+  ?assertEqual({error, killed}, wait_for_new_connection(GetConn, Conn2, 1000)),
+  ok = brod:stop_client(Client).
+
 t_auto_start_producers({init, Config}) ->
   Config;
 t_auto_start_producers({'end', Config}) ->
@@ -487,6 +512,20 @@ subscribe_retry_once(Client, Topic, Partition, Options) ->
       timer:sleep(1000),
       brod:subscribe(Client, self(), Topic, Partition, Options)
   end.
+
+%% Call GetConn until it returns something other than the old connection,
+%% that is until the client has handled the old connection going down.
+%% Fails the test case if that hasn't happened within Timeout ms.
+wait_for_new_connection(GetConn, OldConn, Timeout) when Timeout > 0 ->
+  case GetConn() of
+    {ok, OldConn} ->
+      timer:sleep(10),
+      wait_for_new_connection(GetConn, OldConn, Timeout - 10);
+    Other ->
+      Other
+  end;
+wait_for_new_connection(_GetConn, _OldConn, _Timeout) ->
+  ct:fail(old_connection_not_down).
 
 retry_writer_loop(Parent, ProduceFun, LastResult) ->
   Result = ProduceFun(),

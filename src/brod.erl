@@ -353,7 +353,11 @@ start_client(BootstrapEndpoints, ClientId) ->
 %%   <li>`reconnect_cool_down_seconds' (optional, default=1)
 %%
 %%     Delay this configured number of seconds before retrying to
-%%     establish a new connection to the kafka partition leader.</li>
+%%     establish a new connection to the kafka partition leader.
+%%     The delay counts from when the last connect attempt failed, or
+%%     from when the connection that went down was established, so a
+%%     connection that was up for longer than this can be re-established
+%%     as soon as it is needed.</li>
 %%
 %%   <li>`allow_topic_auto_creation' (optional, default=true)
 %%

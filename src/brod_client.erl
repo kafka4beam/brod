@@ -121,6 +121,9 @@
 -record(conn,
        { endpoint :: endpoint()
        , pid :: connection() | dead_conn()
+         %% When the connection was established,
+         %% ?undef if the connect attempt failed.
+       , connected_at :: ?undef | erlang:timestamp()
        }).
 -type conn_state() :: #conn{}.
 -record(state,
@@ -222,8 +225,9 @@ stop_consumer(Client, TopicName) ->
 %%
 %% Return already established connection towards the leader broker,
 %% Otherwise a new one is established and cached in client state.
-%% If the old connection was dead less than a configurable N seconds ago,
-%% `{error, LastReason}' is returned.
+%% If it is called during the reconnect cool-down period
+%% (`reconnect_cool_down_seconds'), `{error, LastReason}' is returned
+%% immediately, without a reconnect attempt.
 -spec get_leader_connection(client(), topic(), partition()) ->
         {ok, pid()} | {error, any()}.
 get_leader_connection(Client, Topic, Partition) ->
@@ -237,8 +241,9 @@ get_bootstrap(Client) ->
 %%
 %% Return already established connection towards the broker,
 %% otherwise a new one is established and cached in client state.
-%% If the old connection was dead less than a configurable N seconds ago,
-%% `{error, LastReason}' is returned.
+%% If it is called during the reconnect cool-down period
+%% (`reconnect_cool_down_seconds'), `{error, LastReason}' is returned
+%% immediately, without a reconnect attempt.
 -spec get_connection(client(), brod:hostname(), brod:portnum()) ->
         {ok, pid()} | {error, any()}.
 get_connection(Client, Host, Port) ->
@@ -801,19 +806,20 @@ ensure_binary(ClientId) when is_binary(ClientId) ->
 maybe_connect(#state{} = State, Endpoint) ->
   case find_conn(Endpoint, State#state.payload_conns) of
     {ok, Pid} -> {{ok, Pid}, State};
-    {error, Reason} -> maybe_connect(State, Endpoint, Reason)
+    {error, NotAlive} -> maybe_connect(State, Endpoint, NotAlive)
   end.
 
--spec maybe_connect(state(), endpoint(), Reason) ->
+-spec maybe_connect(state(), endpoint(), NotAlive) ->
         {Result, state()} when
-          Reason :: not_found | dead_conn(),
+          NotAlive :: not_found | conn_state(),
           Result :: {ok, pid()} | {error, any()}.
 maybe_connect(State, Endpoint, not_found) ->
   %% connect for the first time
   connect(State, Endpoint);
 maybe_connect(#state{client_id = ClientId} = State,
-              {Host, Port} = Endpoint, ?dead_since(Ts, Reason)) ->
-  case is_cooled_down(Ts, State) of
+              {Host, Port} = Endpoint,
+              #conn{pid = ?dead_since(_, Reason)} = Conn) ->
+  case is_cooled_down(cool_down_start(Conn), State) of
     true ->
       connect(State, Endpoint);
     false ->
@@ -835,6 +841,7 @@ connect(#state{ client_id = ClientId
                        [ClientId, Host, Port]),
         #conn{ endpoint = Endpoint
              , pid = Pid
+             , connected_at = os:timestamp()
              };
       {error, Reason} ->
         ?BROD_LOG_ERROR("client ~p failed to connect to ~s:~p~n"
@@ -881,15 +888,23 @@ mark_dead(Reason) -> ?dead_since(os:timestamp(), Reason).
 -spec find_conn(endpoint(), [conn_state()]) ->
         {ok, pid()} %% normal case
       | {error, not_found} %% first call
-      | {error, dead_conn()}.
+      | {error, conn_state()}. %% dead connection
 find_conn(Endpoint, Conns) ->
   case lists:keyfind(Endpoint, #conn.endpoint, Conns) of
     #conn{pid = Pid} when is_pid(Pid)        -> {ok, Pid};
-    #conn{pid= ?dead_since(_, _) = NotAlive} -> {error, NotAlive};
+    #conn{pid= ?dead_since(_, _)} = NotAlive -> {error, NotAlive};
     false                                    -> {error, not_found}
   end.
 
-%% Check if the connection is down for long enough to retry.
+%% The reconnect cool-down counts from when the connect attempt failed, or
+%% from when the connection that went down was established. So at most one
+%% connection to an endpoint is attempted per cool-down period, and one that
+%% was up for longer than the cool-down, such as an idle one that the broker
+%% closed, can be re-established as soon as it is needed.
+cool_down_start(#conn{connected_at = ?undef, pid = ?dead_since(Ts, _)}) -> Ts;
+cool_down_start(#conn{connected_at = ConnectedAt}) -> ConnectedAt.
+
+%% Check if the reconnect cool-down that started at Ts has passed.
 is_cooled_down(Ts, #state{config = Config}) ->
   Threshold = config(reconnect_cool_down_seconds, Config,
                      ?DEFAULT_RECONNECT_COOL_DOWN_SECONDS),
