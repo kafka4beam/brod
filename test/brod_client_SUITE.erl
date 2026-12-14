@@ -464,7 +464,7 @@ produce_and_consume_message(Host, Client, ClientConfig) ->
   ok = start_client(Host, Client, ClientConfig),
   ok = brod:start_consumer(Client, ?TOPIC, []),
   {ok, ConsumerPid} =
-    brod:subscribe(Client, self(), ?TOPIC, 0, [{begin_offset, latest}]),
+    subscribe_retry_once(Client, ?TOPIC, 0, [{begin_offset, latest}]),
   ok = brod:start_producer(Client, ?TOPIC, []),
   ?assertEqual(ok, brod:produce_sync(Client, ?TOPIC, 0, K, <<"v">>)),
   ?WAIT({ConsumerPid,
@@ -473,6 +473,20 @@ produce_and_consume_message(Host, Client, ClientConfig) ->
                            , messages = [#kafka_message{key = K}]
                            }}, ok, 5000),
   ok.
+
+%% On subscribe, the consumer connects to the partition leader, with a 5s
+%% deadline. A TLS handshake that stalls past it fails the subscription.
+%% Retry once with a fresh connection, as brod_topic_subscriber does when
+%% a subscription fails.
+subscribe_retry_once(Client, Topic, Partition, Options) ->
+  case brod:subscribe(Client, self(), Topic, Partition, Options) of
+    {ok, ConsumerPid} ->
+      {ok, ConsumerPid};
+    {error, Reason} ->
+      ct:pal("subscribe failed, retrying once: ~p", [Reason]),
+      timer:sleep(1000),
+      brod:subscribe(Client, self(), Topic, Partition, Options)
+  end.
 
 retry_writer_loop(Parent, ProduceFun, LastResult) ->
   Result = ProduceFun(),
