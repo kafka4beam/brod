@@ -38,8 +38,14 @@
 %%%    consumption of the messages. Group coordinator will commit the
 %%%    acknowledged offsets at configured interval.
 %%%
-%%% 2. Call {@link brod_group_coordinator:commit_offsets/2}
-%%%    to force an immediate offset commit if necessary.
+%%% 2. Call {@link brod_group_coordinator:commit_offsets_async/1}
+%%%    to force an immediate commit of the acknowledged offsets if necessary.
+%%%    Acknowledge an offset with {@link brod_group_coordinator:ack/5} before
+%%%    the call to include it in the commit.
+%%%    Do not call {@link brod_group_coordinator:commit_offsets/1} or
+%%%    {@link brod_group_coordinator:commit_offsets/2} from the group member
+%%%    process. They wait for the coordinator, which may be waiting for the
+%%%    member in `assignments_revoked/1', and then time out after 5 seconds.
 %%%
 %%% For group members that manage offsets locally, do:
 %%%
