@@ -30,8 +30,9 @@ jobs:
         uses: actions/cache@v3
         with:
           path: _build
-          key: ${{ runner.os }}-${{ env.OTP_VERSION }}-rebar-${{ hashFiles('**/rebar.lock') }}
-          restore-keys: ${{ runner.os }}-rebar-
+          # rebar.lock is not committed, so the key must change with rebar.config.
+          # No restore-keys: a cached _build from older deps would be used as is.
+          key: ${{ runner.os }}-${{ env.OTP_VERSION }}-rebar-${{ hashFiles('rebar.config', 'rebar.config.script', '**/rebar.lock') }}
       - name: Cache Dialyzer PLTs
         uses: actions/cache@v3
         with:
@@ -54,8 +55,8 @@ jobs:
         uses: actions/cache@v3
         with:
           path: _build
-          key: ${{ runner.os }}-${{ matrix.vsn[0] }}-rebar-${{ hashFiles('**/rebar.lock') }}
-          restore-keys: ${{ runner.os }}-${{ matrix.vsn[0] }}-rebar-
+          # See the lint job: the key changes with rebar.config, no restore-keys.
+          key: ${{ runner.os }}-${{ matrix.vsn[0] }}-rebar-${{ hashFiles('rebar.config', 'rebar.config.script', '**/rebar.lock') }}
       - name: Install Erlang
         uses: erlef/setup-beam@v1
         with:
