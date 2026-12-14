@@ -157,6 +157,99 @@ collect_exit_messages(Acc) ->
     Acc
   end.
 
+%% A fetch response with no messages and a high-watermark above the fetch
+%% offset. Kafka before 0.11 (Fetch API v0 to v3) returns one when the
+%% high-watermark moves while it reads the log, although a message exists
+%% at that offset. Kafka 0.11 and later return one only for a hole.
+fetch_empty_response_below_high_watermark_test_() ->
+  {foreach,
+   fun() -> meck:new(kpro, [passthrough, no_passthrough_cover, no_history]) end,
+   fun(_) ->
+       meck:unload(kpro),
+       erase(responses),
+       _ = fetched_offsets(),
+       ok
+   end,
+   [ {"v3: a retry at the same offset finds the message",
+      fun() ->
+          ?assertEqual({[36, 36], {ok, {37, [{36, <<"v">>}]}}},
+                       fetch_from_36(3, [empty, message_36]))
+      end}
+   , {"v3: a hole is skipped after one retry",
+      fun() ->
+          ?assertEqual({[36, 36, 37], {ok, {38, [{37, <<"v">>}]}}},
+                       fetch_from_36(3, [empty, empty, message_37]))
+      end}
+   , {"v4: a hole is skipped at once",
+      fun() ->
+          ?assertEqual({[36, 37], {ok, {38, [{37, <<"v">>}]}}},
+                       fetch_from_36(4, [empty, message_37]))
+      end}
+   ]}.
+
+%% Fetch from offset 36 with the given Fetch API version, answering each
+%% request with the next of Responses. Return the fetched offsets and the
+%% result, with messages as {Offset, Value}.
+fetch_from_36(Vsn, Responses) ->
+  put(responses, Responses),
+  meck:expect(kpro, request_sync,
+              fun(_Conn, #kpro_req{ref = Ref, msg = Offset}, _Timeout) ->
+                  self() ! {fetched, Offset},
+                  [Response | Rest] = get(responses),
+                  put(responses, Rest),
+                  {ok, #kpro_rsp{ ref = Ref
+                                , api = fetch
+                                , vsn = Vsn
+                                , msg = fetch_rsp(Response)
+                                }}
+              end),
+  ReqFun = fun(Offset, _MaxBytes) ->
+               #kpro_req{ref = make_ref(), api = fetch, vsn = Vsn, msg = Offset}
+           end,
+  Result =
+    case brod_utils:fetch(self(), ReqFun, 36, 1000) of
+      {ok, {StableOffset, Msgs}} ->
+        {ok, {StableOffset, [{O, V} || #kafka_message{offset = O, value = V}
+                                         <- Msgs]}};
+      Other ->
+        Other
+    end,
+  {fetched_offsets(), Result}.
+
+fetched_offsets() ->
+  receive
+    {fetched, Offset} -> [Offset | fetched_offsets()]
+  after 0 ->
+    []
+  end.
+
+fetch_rsp(empty) ->
+  fetch_rsp(37, <<>>);
+fetch_rsp(message_36) ->
+  fetch_rsp(37, message_set(36));
+fetch_rsp(message_37) ->
+  fetch_rsp(38, message_set(37)).
+
+fetch_rsp(HighWatermark, RecordSet) ->
+  Header = #{ partition => 0
+            , error_code => ?no_error
+            , high_watermark => HighWatermark
+            },
+  #{ error_code => ?no_error
+   , responses =>
+       [#{ topic => <<"topic">>
+         , partition_responses =>
+             [#{partition_header => Header, record_set => RecordSet}]
+         }]
+   }.
+
+%% A magic v1 message set, as Kafka 0.10 returns it, with one message at
+%% Offset. The offset is not covered by the message's CRC.
+message_set(Offset) ->
+  <<_:64, Rest/binary>> =
+    kpro:encode_batch(1, [#{key => <<>>, value => <<"v">>}], no_compression),
+  <<Offset:64, Rest/binary>>.
+
 %%%_* Emacs ====================================================================
 %%% Local Variables:
 %%% allout-layout: t
