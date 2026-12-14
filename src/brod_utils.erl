@@ -507,34 +507,43 @@ fetch_one_batch(Conn, ReqFun, Offset, MaxBytes) ->
 -spec do_fetch(connection(), req_fun(), offset(), kpro:count()) ->
         {ok, {offset(), offset(), [brod:message()]}} | {error, any()}.
 do_fetch(Conn, ReqFun, Offset, MaxBytes) ->
-  Request = ReqFun(Offset, MaxBytes),
+  do_fetch(Conn, ReqFun, Offset, MaxBytes, _IsRetry = false).
+
+do_fetch(Conn, ReqFun, Offset, MaxBytes, IsRetry) ->
+  #kpro_req{vsn = Vsn} = Request = ReqFun(Offset, MaxBytes),
   case request_sync(Conn, Request, infinity) of
     {ok, #{error_code := ErrorCode}} when ?IS_ERROR(ErrorCode) ->
       {error, ErrorCode};
     {ok, #{batches := ?incomplete_batch(Size)}} ->
-      do_fetch(Conn, ReqFun, Offset, Size);
+      do_fetch(Conn, ReqFun, Offset, Size, false);
     {ok, #{header := Header, batches := Batches}} ->
       StableOffset = get_stable_offset(Header),
       {NewBeginOffset0, Msgs} = flatten_batches(Offset, Header, Batches),
       case Offset < StableOffset andalso Msgs =:= [] of
-        true ->
-          NewBeginOffset =
-            case NewBeginOffset0 > Offset of
-              true ->
-                %% Not reached the latest stable offset yet,
-                %% but resulted in an empty batch-set,
-                %% i.e. all messages are dropped due to they are before
-                %% the last fetch Offset.
-                %% try again with new begin-offset.
-                NewBeginOffset0;
-              false when NewBeginOffset0 =:= Offset ->
-                %% There are chances that Kafka may return empty message set
-                %% when messages are deleted from a compacted topic.
-                %% Since there is no way to know how big the 'hole' is
-                %% we can only bump begin_offset with +1 and try again.
-                NewBeginOffset0 + 1
-            end,
-          do_fetch(Conn, ReqFun, NewBeginOffset, MaxBytes);
+        true when NewBeginOffset0 > Offset ->
+          %% Not reached the latest stable offset yet,
+          %% but resulted in an empty batch-set,
+          %% i.e. all messages are dropped due to they are before
+          %% the last fetch Offset.
+          %% try again with new begin-offset.
+          do_fetch(Conn, ReqFun, NewBeginOffset0, MaxBytes, false);
+        true when NewBeginOffset0 =:= Offset andalso Vsn < 4 andalso
+             not IsRetry ->
+          %% Kafka before 0.11 (Fetch API v0 to v3) has a race condition:
+          %% the broker reads the high-watermark once to limit the read and
+          %% once more for the response. If a follower moves the
+          %% high-watermark in between, the response has no messages but a
+          %% high-watermark above Offset, although messages exist there.
+          %% The high-watermark only grows, so the retry reads at least up
+          %% to the one in this response: if it is empty too, Offset is a
+          %% hole.
+          do_fetch(Conn, ReqFun, Offset, MaxBytes, true);
+        true when NewBeginOffset0 =:= Offset ->
+          %% There are chances that Kafka may return empty message set
+          %% when messages are deleted from a compacted topic.
+          %% Since there is no way to know how big the 'hole' is
+          %% we can only bump begin_offset with +1 and try again.
+          do_fetch(Conn, ReqFun, Offset + 1, MaxBytes, false);
         false ->
           {ok, {StableOffset, NewBeginOffset0, Msgs}}
       end;

@@ -41,6 +41,13 @@
     now skips only from Fetch v4 (Kafka 0.11) on, and retries the same
     offset on older versions. The warning it logs when skipping is also
     fixed: it was missing the Fetch API version argument.
+  - Stop `brod:fetch` and `brod:fold` from skipping messages on Kafka 0.10.
+    On a fetch response with no messages below the high-watermark, they
+    skipped one offset, but Kafka 0.10 (Fetch v2 and v3) returns such a
+    response for messages that exist: the broker can report a
+    high-watermark that moved after it read the log. On Fetch versions
+    before v4 (Kafka 0.11), they now fetch the same offset once more, and
+    skip it only if that response is empty too.
 
 - 4.7.1
   - Close `brod_client`'s metadata connection when a request on it times
