@@ -330,6 +330,12 @@ ack(Pid, GenerationId, Topic, Partition, Offset) ->
   ok.
 
 %% @doc Force commit collected (acked) offsets immediately.
+%%
+%% The call waits up to 5 seconds for the result, and returns
+%% `{error, timeout}' if there is none. Do not call it from the group member
+%% process: the coordinator may be waiting for the member in
+%% `assignments_revoked/1', and the call then times out.
+%% Use {@link commit_offsets_async/1} there.
 -spec commit_offsets(pid()) -> ok | {error, any()}.
 commit_offsets(CoordinatorPid) ->
   commit_offsets(CoordinatorPid, _Offsets = []).
@@ -340,6 +346,10 @@ commit_offsets(CoordinatorPid) ->
 %% NOTE: `lists:usort/1' is applied on the given extra offsets to commit,
 %%       meaning if two or more offsets for the same topic-partition exist
 %%       in the list, only the one closest the head of the list is kept
+%%
+%% Do not call it from the group member process, for the same reason as
+%% {@link commit_offsets/1}. A member that needs to commit an offset should
+%% acknowledge it with {@link ack/5} and call {@link commit_offsets_async/1}.
 -spec commit_offsets(pid(),
                      [{{brod:topic(), brod:partition()}, brod:offset()}]) ->
                         ok | {error, any()}.
@@ -1596,7 +1606,7 @@ is_commit_possible_test() ->
   ?assertNot(is_commit_possible(?fenced_instance_id)),
   ?assert(is_commit_possible(?not_coordinator)).
 
-async_commit_waits_for_rejoin_test() ->
+async_commit_ignored_out_of_group_test() ->
   State = #state{ is_in_group = false
                 , acked_offsets = [{{<<"topic">>, 0}, 42}]
                 },

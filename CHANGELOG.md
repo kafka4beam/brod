@@ -1,5 +1,17 @@
 # Changelog
 
+- 4.7.2
+  - Fix a deadlock between a v1 group subscriber (`brod_group_subscriber`)
+    and its group coordinator. When `brod_group_subscriber:commit/1` ran
+    while the coordinator was revoking assignments, each process waited for
+    the other until the commit timed out after 5 seconds, and the subscriber
+    crashed. The subscriber now sends the commit request without waiting
+    for the result. A failed commit no longer crashes the subscriber: the
+    coordinator rejoins the group, as it does when a periodic commit fails.
+  - Add `brod_group_coordinator:commit_offsets_async/1`. A group member
+    should use it, not `commit_offsets/1,2`, to force a commit from its own
+    process.
+
 - 4.7.1
   - Close `brod_client`'s metadata connection when a request on it times
     out, so the next call opens a new one. Before, every later call reused
