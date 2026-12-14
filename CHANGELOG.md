@@ -25,6 +25,14 @@
   - Add `brod_group_coordinator:commit_offsets_async/1`. A group member
     should use it, not `commit_offsets/1,2`, to force a commit from its own
     process.
+  - `brod_consumer` kills a connection it owns (`share_leader_conn = false`,
+    the default) when it looks up the partition leader again after a fetch
+    error such as `not_leader_for_partition`. Before, the old connection
+    stayed open until Kafka closed the idle socket, and the consumer then
+    logged `got unexpected info: {'EXIT', Pid, {shutdown, tcp_closed}}`.
+    The consumer also kills its own connection when it stops, instead of
+    closing it with `kpro:close_connection/1`, which waits for the
+    connection to reply with no timeout.
 
 - 4.7.1
   - Close `brod_client`'s metadata connection when a request on it times
