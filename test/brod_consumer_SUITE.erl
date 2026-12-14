@@ -669,7 +669,7 @@ consumer_connection_restart(Config, ConsumerConfig) ->
       ?assertNot(is_process_alive(ConsumerPid)),
       ?assert(is_process_alive(NewConnPid));
     false ->
-      %% assert normal shutdown
+      %% assert the consumer stops normally and kills its own connection
       Ref1 = erlang:monitor(process, NewConnPid),
       Ref2 = erlang:monitor(process, ConsumerPid),
       %% assert connection linked to consumer
@@ -678,9 +678,9 @@ consumer_connection_restart(Config, ConsumerConfig) ->
       ok = brod_consumer:stop(ConsumerPid),
       Wait = fun() ->
         ?WAIT_ONLY({'DOWN', Ref, process, _, Reason},
-        begin
-          ?assertEqual(normal, Reason),
-          ?assert(Ref =:= Ref1 orelse Ref =:= Ref2)
+        case Ref of
+          Ref1 -> ?assertEqual(killed, Reason);
+          Ref2 -> ?assertEqual(normal, Reason)
         end)
       end,
     Wait(),
@@ -743,7 +743,7 @@ t_consumer_connection_restart_2(Config) ->
   Nums2 = Receive(Nums1, 5000),
   ?assertError(timeout, Receive(Nums2, 100)),
   ?assertEqual(NumsCnt - 2, length(Nums2)),
-  %% assert normal shutdown
+  %% assert the consumer stops normally and kills its own connection
   Ref1 = erlang:monitor(process, NewConnPid),
   Ref2 = erlang:monitor(process, ConsumerPid),
   %% assert connection linked to consumer
@@ -752,9 +752,9 @@ t_consumer_connection_restart_2(Config) ->
   ok = brod_consumer:stop(ConsumerPid),
   Wait = fun() ->
              ?WAIT_ONLY({'DOWN', Ref, process, _, Reason},
-                        begin
-                          ?assertEqual(normal, Reason),
-                          ?assert(Ref =:= Ref1 orelse Ref =:= Ref2)
+                        case Ref of
+                          Ref1 -> ?assertEqual(killed, Reason);
+                          Ref2 -> ?assertEqual(normal, Reason)
                         end)
          end,
   Wait(),

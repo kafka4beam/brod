@@ -477,9 +477,7 @@ handle_cast(Cast, State) ->
 terminate(Reason, #state{ client_pid = ClientPid
                         , topic = Topic
                         , partition = Partition
-                        , connection = Connection
-                        , connection_mref = Mref
-                        }) ->
+                        } = State) ->
   IsNormal = brod_utils:is_normal_reason(Reason),
   %% deregister consumer if it's shared connection and normal shutdown
   case is_pid(ClientPid) andalso IsNormal of
@@ -488,13 +486,7 @@ terminate(Reason, #state{ client_pid = ClientPid
     false ->
       ok
   end,
-  %% close connection if it's owned by this consumer
-  case Mref =:= ?undef andalso is_pid(Connection) andalso is_process_alive(Connection) of
-    true ->
-      kpro:close_connection(Connection);
-    false ->
-      ok
-  end,
+  ok = drop_connection(State),
   %% write a log if it's not a normal reason
   IsNormal orelse ?BROD_LOG_ERROR("Consumer ~s-~w terminate reason: ~p",
                                   [Topic, Partition, Reason]),
@@ -522,7 +514,7 @@ drop_connection(#state{connection = Pid, connection_mref = ?undef})
     ok
   end;
 drop_connection(#state{connection_mref = Mref}) when is_reference(Mref) ->
-  erlang:demonitor(Mref),
+  erlang:demonitor(Mref, [flush]),
   ok;
 drop_connection(#state{}) ->
   ok.

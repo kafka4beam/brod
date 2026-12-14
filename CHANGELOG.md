@@ -6,6 +6,9 @@
     error such as `not_leader_for_partition`. Before, the old connection
     stayed open until Kafka closed the idle socket, and the consumer then
     logged `got unexpected info: {'EXIT', Pid, {shutdown, tcp_closed}}`.
+    The consumer also kills its own connection when it stops, instead of
+    closing it with `kpro:close_connection/1`, which waits for the
+    connection to reply with no timeout.
 
 - 4.7.1
   - Close `brod_client`'s metadata connection when a request on it times
