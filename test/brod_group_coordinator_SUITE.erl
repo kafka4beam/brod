@@ -36,11 +36,17 @@
         , assignments_received/4
         ]).
 
+-export([ init/2
+        , handle_message/4
+        ]).
+
 %% Test cases
 -export([ t_acks_during_revoke/1
+        , t_subscriber_commit_during_revoke/1
         , t_commit_offsets_without_connection/1
         , t_update_topics_triggers_rebalance/1
         , t_offset_fetch_minus_one_falls_back_to_reset_policy/1
+        , t_committed_offset_zero_starts_from_earliest/1
         , t_member_id_required_dynamic_member/1
         , t_static_member_falls_back_on_old_broker/1
         , t_static_member_does_not_leave_group/1
@@ -94,7 +100,94 @@ assignments_received({Pid, Count}, _MemberId, GenerationId, TopicAssignments) ->
   Pid ! {assignments_received, Count, GenerationId, TopicAssignments},
   ok.
 
+init(_GroupId, {Parent, Marker}) ->
+  {ok, {Parent, Marker}}.
+
+handle_message(_Topic, _Partition, #kafka_message{value = Marker},
+               {Parent, Marker} = State) ->
+  Parent ! {handling_marker, self()},
+  receive commit -> ok end,
+  ok = brod_group_subscriber:commit(self()),
+  {ok, ack, State};
+handle_message(_Topic, _Partition, _Message, State) ->
+  {ok, ack, State}.
+
 %%%_* Test functions ===========================================================
+
+t_subscriber_commit_during_revoke(Config) when is_list(Config) ->
+  GroupId = iolist_to_binary(
+              ["brod-grp-coord-commit-during-revoke-",
+               integer_to_list(erlang:system_time())]),
+  Marker = term_to_binary(make_ref()),
+  {ok, Offset} =
+    brod:produce_sync_offset(?CLIENT_ID, ?TOPIC, ?PARTITION, <<>>, Marker),
+  {ok, Subscriber} =
+    brod_group_subscriber:start_link(
+      ?CLIENT_ID, GroupId, [?TOPIC],
+      [{offset_commit_interval_seconds, 60}],
+      [{begin_offset, earliest}], ?MODULE, {self(), Marker}),
+  Coordinator = linked_coordinator(Subscriber),
+  ?assert_receive({handling_marker, Subscriber}, ok),
+  ok = sys:suspend(Coordinator),
+  ok = brod_group_coordinator:update_topics(Coordinator, [?TOPIC]),
+  Subscriber ! commit,
+  wait_until(fun() -> has_commit_request(Coordinator) end),
+  ok = sys:resume(Coordinator),
+  wait_until(fun() -> committed_offset(GroupId) =:= Offset + 1 end),
+  ?assert(is_process_alive(Subscriber)),
+  ?assert(is_process_alive(Coordinator)),
+  ok = brod_group_subscriber:stop(Subscriber).
+
+linked_coordinator(Subscriber) ->
+  {links, Links} = process_info(Subscriber, links),
+  [Coordinator] =
+    [Pid || Pid <- Links, is_pid(Pid),
+            is_coordinator(proc_lib:initial_call(Pid))],
+  Coordinator.
+
+is_coordinator({brod_group_coordinator, init, _Args}) -> true;
+is_coordinator(_) -> false.
+
+has_commit_request(Coordinator) ->
+  {messages, Messages} = process_info(Coordinator, messages),
+  lists:any(fun({'$gen_cast', commit_offsets}) -> true;
+               ({'$gen_call', _, {commit_offsets, _}}) -> true;
+               (_) -> false
+            end, Messages).
+
+committed_offset(GroupId) ->
+  {ok, Topics} = brod:fetch_committed_offsets(?CLIENT_ID, GroupId),
+  Offsets = [O || T <- Topics, topic_name(T) =:= ?TOPIC,
+                  P <- topic_partitions(T),
+                  {?PARTITION, O} <- [partition_offset(P)]],
+  case Offsets of
+    [Offset] -> Offset;
+    [] -> undefined
+  end.
+
+topic_name(#{name := Name}) -> Name;
+topic_name(#{topic := Name}) -> Name.
+
+topic_partitions(#{partitions := Partitions}) -> Partitions;
+topic_partitions(#{partition_responses := Partitions}) -> Partitions.
+
+partition_offset(#{partition_index := P, committed_offset := O}) -> {P, O};
+partition_offset(#{partition := P, offset := O}) -> {P, O};
+partition_offset(_) -> undefined.
+
+wait_until(Fun) ->
+  wait_until(Fun, 200).
+
+wait_until(_Fun, 0) ->
+  ct:fail(condition_not_met);
+wait_until(Fun, Attempts) ->
+  case Fun() of
+    true -> ok;
+    false ->
+      timer:sleep(50),
+      wait_until(Fun, Attempts - 1)
+  end.
+
 
 t_acks_during_revoke(Config) when is_list(Config) ->
   {ok, GroupCoordinator1Pid} =
@@ -255,6 +348,64 @@ t_offset_fetch_minus_one_falls_back_to_reset_policy(Config) when is_list(Config)
     %% Pre-fix: would have been the HWM (>=1) since "latest" is the consumer
     %% default begin_offset.
     ?assertEqual(0, FetchOffset)
+  after
+    ok = brod_group_subscriber_v2:stop(SubscriberPid)
+  end.
+
+%% A committed offset of 0 (e.g. after an external reset to the start of a
+%% partition that still begins at offset 0) must start the v2 subscriber at
+%% the start of the partition. The worker turns a committed offset into an
+%% acked offset by subtracting 1, and -1 is read as 'latest', so before the
+%% fix the subscriber silently skipped everything already in the partition.
+t_committed_offset_zero_starts_from_earliest({init, Config}) ->
+  meck:new(brod_kafka_request, [passthrough]),
+  Config;
+t_committed_offset_zero_starts_from_earliest({'end', _Config}) ->
+  meck:unload(brod_kafka_request),
+  ok;
+t_committed_offset_zero_starts_from_earliest(Config) when is_list(Config) ->
+  Topic = ?TOPIC,
+  %% A message in the partition makes 'latest' differ from its start.
+  {ok, _} = brod:produce_sync_offset(?CLIENT_ID, Topic, ?PARTITION,
+                                     <<>>, <<"msg">>),
+  GroupId = list_to_binary(
+              "brod-grp-coord-commit-zero-" ++
+              integer_to_list(erlang:unique_integer([positive]))),
+  %% Commit offset 0 to Kafka, as an external reset to earliest does.
+  ok = brod_cg_commits:run(?CLIENT_ID, [ {id, GroupId}
+                                       , {topic, Topic}
+                                       , {offsets, [{?PARTITION, 0}]}
+                                       ]),
+  Self = self(),
+  meck:expect(brod_kafka_request, fetch,
+    fun(Pid, T, P, Offset, WT, MinB, MaxB, IL) ->
+        Self ! {fetch, T, P, Offset},
+        meck:passthrough([Pid, T, P, Offset, WT, MinB, MaxB, IL])
+    end),
+  %% No begin_offset in consumer config: the consumer default is 'latest',
+  %% which is where the subscriber started before the fix.
+  {ok, SubscriberPid} =
+    brod:start_link_group_subscriber_v2(
+      #{ client          => ?CLIENT_ID
+       , group_id        => GroupId
+       , topics          => [Topic]
+       , group_config    => []
+       , consumer_config => []
+       , cb_module       => brod_test_group_subscriber
+       , message_type    => message
+       , init_data       => #{}
+       }),
+  try
+    FetchOffset = receive
+                    {fetch, Topic, ?PARTITION, O} -> O
+                  after 30000 ->
+                    ct:fail({no_fetch_observed,
+                             erlang:process_info(self(), messages)})
+                  end,
+    {ok, Earliest} = brod:resolve_offset(kafka_test_helper:bootstrap_hosts(),
+                                         Topic, ?PARTITION, earliest,
+                                         client_config()),
+    ?assertEqual(Earliest, FetchOffset)
   after
     ok = brod_group_subscriber_v2:stop(SubscriberPid)
   end.

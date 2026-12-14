@@ -409,7 +409,7 @@ handle_cast({ack, Topic, Partition, Offset, Commit}, State) ->
   NewState = handle_ack(AckRef, State, Commit),
   {noreply, NewState};
 handle_cast(commit_offsets, State) ->
-  ok = brod_group_coordinator:commit_offsets(State#state.coordinator),
+  ok = brod_group_coordinator:commit_offsets_async(State#state.coordinator),
   {noreply, State};
 handle_cast({commit_offset, Topic, Partition, Offset}, State) ->
   #state{ coordinator  = Coordinator

@@ -1,6 +1,30 @@
 # Changelog
 
 - 4.7.2
+  - Start `brod_group_subscriber_v2` from `earliest` when a partition's
+    committed Kafka offset is 0. The worker turned the committed offset
+    into an acked offset by subtracting 1, and -1 means `latest`, so a
+    group reset to the start of a partition that still begins at offset 0
+    skipped every message already in it.
+  - Pin `kafka_protocol-4.3.10` (previous version 4.3.6). This brings:
+    - Support for IPv6 broker addresses (4.3.7).
+    - SASL reauthentication fixes: concurrent in-flight requests are restored
+      after reauthentication, and the reauthentication delay follows the
+      session lifetime the broker reports (4.3.8).
+    - SSL option `{server_name_indication, none}` or
+      `{server_name_indication, disable}` is passed to `ssl` as
+      `{server_name_indication, disable}`, so no SNI is sent. With `disable`,
+      `ssl` also skips the host name check of the broker certificate (4.3.10).
+  - Fix a deadlock between a v1 group subscriber (`brod_group_subscriber`)
+    and its group coordinator. When `brod_group_subscriber:commit/1` ran
+    while the coordinator was revoking assignments, each process waited for
+    the other until the commit timed out after 5 seconds, and the subscriber
+    crashed. The subscriber now sends the commit request without waiting
+    for the result. A failed commit no longer crashes the subscriber: the
+    coordinator rejoins the group, as it does when a periodic commit fails.
+  - Add `brod_group_coordinator:commit_offsets_async/1`. A group member
+    should use it, not `commit_offsets/1,2`, to force a commit from its own
+    process.
   - `brod_consumer` kills a connection it owns (`share_leader_conn = false`,
     the default) when it looks up the partition leader again after a fetch
     error such as `not_leader_for_partition`. Before, the old connection
