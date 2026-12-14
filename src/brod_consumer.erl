@@ -576,7 +576,7 @@ handle_batches(Header, [], #state{begin_offset = BeginOffset} = State0, Vsn) ->
   StableOffset = brod_utils:get_stable_offset(Header),
   State =
     case BeginOffset < StableOffset of
-      true when Vsn > 0 ->
+      true when Vsn >= 4 ->
         %% There are chances that Kafka may return empty message set
         %% when messages are deleted from a compacted topic.
         %% Since there is no way to know how big the 'hole' is
@@ -586,15 +586,18 @@ handle_batches(Header, [], #state{begin_offset = BeginOffset} = State0, Vsn) ->
                           [State0#state.topic,
                            State0#state.partition,
                            BeginOffset,
+                           Vsn,
                            BeginOffset + 1
                           ]),
         State1 = State0#state{begin_offset = BeginOffset + 1},
         maybe_send_fetch_request(State1);
       true ->
-        %% Fetch API v0 (Kafka 0.9 and 0.10) seems to have a race condition:
-        %% Kafka returns empty batch even if BeginOffset is lower than high-watermark
-        %% if fetch request is sent in a tight loop
-        %% Retry seems to resolve the issue
+        %% Kafka before 0.11 (Fetch API v0 to v3) has a race condition:
+        %% the broker reads the high-watermark once to limit the read and
+        %% once more for the response. If a follower moves the
+        %% high-watermark in between, the response has no messages but a
+        %% high-watermark above BeginOffset, although messages exist there.
+        %% Skipping would lose a message: retry from the same offset.
         maybe_delay_fetch_request(State0);
       false ->
         %% We have either reached the end of a partition
@@ -1017,6 +1020,25 @@ pending_acks_test() ->
   ?assertEqual([100, 101], pending_acks_to_offset_list(Pending3)),
   Pending4 = handle_ack(Pending3, 101),
   ?assertEqual([], pending_acks_to_offset_list(Pending4)).
+
+%% An empty fetch response below the high-watermark skips one offset only
+%% on Kafka 0.11 and later (Fetch API v4 and later). Older brokers return
+%% such a response for messages that exist: see handle_batches/4.
+empty_batch_below_high_watermark_test() ->
+  State = #state{ topic         = <<"topic">>
+                , partition     = 0
+                , begin_offset  = 36
+                , sleep_timeout = 0
+                },
+  Header = #{high_watermark => 37},
+  BeginOffset =
+    fun(Vsn) ->
+      {noreply, #state{begin_offset = O}} =
+        handle_batches(Header, [], State, Vsn),
+      O
+    end,
+  ?assertEqual([36, 36, 36, 36], [BeginOffset(V) || V <- [0, 1, 2, 3]]),
+  ?assertEqual([37, 37], [BeginOffset(V) || V <- [4, 11]]).
 
 -endif. % TEST
 

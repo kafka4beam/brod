@@ -33,6 +33,14 @@
     The consumer also kills its own connection when it stops, instead of
     closing it with `kpro:close_connection/1`, which waits for the
     connection to reply with no timeout.
+  - Stop `brod_consumer` from skipping messages on Kafka 0.10. On an empty
+    fetch response below the high-watermark, the consumer skipped one
+    offset for any Fetch API version above 0, but Kafka 0.10 (Fetch v2 and
+    v3) returns such a response for messages that exist: the broker can
+    report a high-watermark that moved after it read the log. The consumer
+    now skips only from Fetch v4 (Kafka 0.11) on, and retries the same
+    offset on older versions. The warning it logs when skipping is also
+    fixed: it was missing the Fetch API version argument.
 
 - 4.7.1
   - Close `brod_client`'s metadata connection when a request on it times
