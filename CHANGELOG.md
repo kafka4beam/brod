@@ -1,6 +1,11 @@
 # Changelog
 
 - 4.7.2
+  - Start `brod_group_subscriber_v2` from `earliest` when a partition's
+    committed Kafka offset is 0. The worker turned the committed offset
+    into an acked offset by subtracting 1, and -1 means `latest`, so a
+    group reset to the start of a partition that still begins at offset 0
+    skipped every message already in it.
   - Pin `kafka_protocol-4.3.10` (previous version 4.3.6). This brings:
     - Support for IPv6 broker addresses (4.3.7).
     - SASL reauthentication fixes: concurrent in-flight requests are restored
