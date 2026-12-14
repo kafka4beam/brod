@@ -1,6 +1,15 @@
 # Changelog
 
 - 4.7.2
+  - Pin `kafka_protocol-4.3.10` (previous version 4.3.6). This brings:
+    - Support for IPv6 broker addresses (4.3.7).
+    - SASL reauthentication fixes: concurrent in-flight requests are restored
+      after reauthentication, and the reauthentication delay follows the
+      session lifetime the broker reports (4.3.8).
+    - SSL option `{server_name_indication, none}` or
+      `{server_name_indication, disable}` is passed to `ssl` as
+      `{server_name_indication, disable}`, so no SNI is sent. With `disable`,
+      `ssl` also skips the host name check of the broker certificate (4.3.10).
   - Fix a deadlock between a v1 group subscriber (`brod_group_subscriber`)
     and its group coordinator. When `brod_group_subscriber:commit/1` ran
     while the coordinator was revoking assignments, each process waited for
