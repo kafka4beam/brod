@@ -48,6 +48,14 @@
     high-watermark that moved after it read the log. On Fetch versions
     before v4 (Kafka 0.11), they now fetch the same offset once more, and
     skip it only if that response is empty too.
+  - Count `reconnect_cool_down_seconds` from when a payload connection was
+    established, not from when it went down. Before, a worker that asked for
+    the connection within the cool-down after the broker closed it (for
+    example for being idle) got an error, and the client logged
+    "(re)connect ... aborted" at error level. A connection that was up for
+    longer than the cool-down is now re-established right away. One that
+    goes down sooner waits until the cool-down has passed since it was
+    established.
 
 - 4.7.1
   - Close `brod_client`'s metadata connection when a request on it times
