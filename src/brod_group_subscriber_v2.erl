@@ -374,12 +374,14 @@ handle_cast({new_assignments, MemberId, GenerationId, Assignments},
                              { topic        = Topic
                              , partition    = Partition
                              , begin_offset = BeginOffset
+                             , leader_epoch = LeaderEpoch
                              } = Assignment,
                            maybe_start_worker( MemberId
                                              , ConsumerConfig
                                              , Topic
                                              , Partition
                                              , BeginOffset
+                                             , LeaderEpoch
                                              , State_
                                              )
                        end
@@ -493,6 +495,7 @@ terminate_worker(WorkerPid) ->
                         , undefined
                           | brod:offset()
                           | {begin_offset, brod:offset_time()}
+                        , kpro:leader_epoch()
                         , state()
                         ) -> state().
 maybe_start_worker( _MemberId
@@ -500,6 +503,7 @@ maybe_start_worker( _MemberId
                   , Topic
                   , Partition
                   , BeginOffset
+                  , LeaderEpoch
                   , State
                   ) ->
   #state{ workers      = Workers
@@ -523,6 +527,7 @@ maybe_start_worker( _MemberId
                       , cb_config    => CbConfig
                       , partition    => Partition
                       , begin_offset => BeginOffset
+                      , leader_epoch => LeaderEpoch
                       , group_id     => GroupId
                       , commit_fun   => CommitFun
                       , ack_fun      => AckFun

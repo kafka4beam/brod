@@ -84,6 +84,8 @@
 %% Called when assignments are received from group leader.
 %% the member process should now call brod:subscribe/5
 %% to start receiving message from kafka.
+%% Pass the assignment's `leader_epoch' (KIP-320) as the `leader_epoch'
+%% subscribe option.
 -callback assignments_received(pid(), brod:group_member_id(),
                                brod:group_generation_id(),
                                brod:received_assignments()) -> ok.

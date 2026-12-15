@@ -262,6 +262,7 @@
                            | {size_stat_window,    non_neg_integer()}
                            | {isolation_level,     brod_consumer:isolation_level()}
                            | {share_leader_conn,   boolean()}
+                           | {leader_epoch,        kpro:leader_epoch()}
                            ].
 %% Consumer configuration.
 %%

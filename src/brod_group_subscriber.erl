@@ -137,6 +137,7 @@
                            | {down, string(), any()} %% consumer restarting
         , consumer_mref   :: ?undef | reference()
         , begin_offset    :: ?undef | brod:offset()
+        , leader_epoch    :: kpro:leader_epoch() % of the committed offset
         , acked_offset    :: ?undef | brod:offset()
         , last_offset     :: ?undef | brod:offset()
         }).
@@ -434,11 +435,13 @@ handle_cast({new_assignments, MemberId, GenerationId, Assignments},
     [ #consumer{ topic_partition = {Topic, Partition}
                , consumer_pid    = ?undef
                , begin_offset    = BeginOffset
+               , leader_epoch    = LeaderEpoch
                , acked_offset    = ?undef
                }
     || #brod_received_assignment{ topic        = Topic
                                 , partition    = Partition
                                 , begin_offset = BeginOffset
+                                , leader_epoch = LeaderEpoch
                                 } <- Assignments
     ],
   NewState = State#state{ consumers      = Consumers
@@ -591,6 +594,7 @@ subscribe_partition(Client, ConsumerConfig, Consumer) ->
   #consumer{ topic_partition = {Topic, Partition}
            , consumer_pid    = Pid
            , begin_offset    = BeginOffset0
+           , leader_epoch    = LeaderEpoch
            , acked_offset    = AckedOffset
            , last_offset     = LastOffset
            } = Consumer,
@@ -610,7 +614,8 @@ subscribe_partition(Client, ConsumerConfig, Consumer) ->
                       ?undef        -> BeginOffset0;
                       N when N >= 0 -> N + 1
                     end,
-      Options = subscribe_options(BeginOffset, ConsumerConfig, Topic, Partition),
+      Options = brod_utils:leader_epoch_option(LeaderEpoch) ++
+                subscribe_options(BeginOffset, ConsumerConfig, Topic, Partition),
       case brod:subscribe(Client, self(), Topic, Partition, Options) of
         {ok, ConsumerPid} ->
           Mref = erlang:monitor(process, ConsumerPid),

@@ -61,6 +61,7 @@
         { topic        :: brod:topic()
         , partition    :: brod:partition()
         , begin_offset :: undefined | brod:offset() | {begin_offset, brod:offset_time()}
+        , leader_epoch :: kpro:leader_epoch() %% of the committed offset
         }).
 
 -type brod_received_assignments() :: [#brod_received_assignment{}].

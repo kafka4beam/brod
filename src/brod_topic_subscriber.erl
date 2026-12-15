@@ -57,7 +57,11 @@
 -type cb_fun() :: fun(( brod:partition()
                       , brod:message() | brod:message_set()
                       , cb_state()) -> cb_ret()).
--type committed_offsets() :: [{brod:partition(), brod:offset()}].
+%% Optionally with the leader epoch of the committed offset (KIP-320),
+%% passed to the partition consumer as the `leader_epoch' subscribe option.
+-type committed_offsets() :: [{brod:partition(), brod:offset()}
+                            | {brod:partition(), brod:offset(),
+                               kpro:leader_epoch()}].
 -type ack_ref()  :: {brod:partition(), brod:offset()}.
 
 -export_type([ cb_ret/0
@@ -82,7 +86,9 @@
 %% Return `{ok, CommittedOffsets, CbState}' where `CommitedOffset' is
 %% the "last seen" before start/restart offsets of each topic in a tuple list
 %% The offset+1 of each partition will be used as the start point when fetching
-%% messages from kafka.
+%% messages from kafka. An offset may come with the leader epoch of its message,
+%% `{Partition, Offset, LeaderEpoch}' (KIP-320), so that the partition consumer
+%% never fetches with an older leader epoch.
 %%
 %% OBS: If there is no offset committed before for certain (or all) partitions
 %%      e.g. CommittedOffsets = [], the consumer will use 'latest' by default,
@@ -125,6 +131,7 @@
         , consumer_mref :: ?undef | reference()
         , acked_offset  :: ?undef | brod:offset()
         , last_offset   :: ?undef | brod:offset() % last offset in last fetch
+        , leader_epoch  :: kpro:leader_epoch() % of the committed offset
         }).
 
 -type consumer() :: #consumer{}.
@@ -336,12 +343,15 @@ handle_continue(?LO_CMD_START_CONSUMER(ConsumerConfig, CommittedOffsets,
   Consumers =
     lists:map(
       fun(Partition) ->
-        AckedOffset = case lists:keyfind(Partition, 1, CommittedOffsets) of
-                        {Partition, Offset} -> Offset;
-                        false               -> ?undef
-                      end,
+        {AckedOffset, LeaderEpoch} =
+          case lists:keyfind(Partition, 1, CommittedOffsets) of
+            {Partition, Offset}        -> {Offset, -1};
+            {Partition, Offset, Epoch} -> {Offset, Epoch};
+            false                      -> {?undef, -1}
+          end,
         #consumer{ partition    = Partition
                  , acked_offset = AckedOffset
+                 , leader_epoch = LeaderEpoch
                  }
       end, Partitions),
   NewState = State#state{consumers = Consumers},
@@ -446,6 +456,7 @@ subscribe_partition(Client, Topic, Consumer) ->
            , consumer_pid = Pid
            , acked_offset = AckedOffset
            , last_offset  = LastOffset
+           , leader_epoch = LeaderEpoch
            } = Consumer,
   case brod_utils:is_pid_alive(Pid) of
     true ->
@@ -458,7 +469,8 @@ subscribe_partition(Client, Topic, Consumer) ->
       %% we may exceed pre-fetch window size.
       Consumer;
     false ->
-      Options = resolve_begin_offset(AckedOffset),
+      Options = brod_utils:leader_epoch_option(LeaderEpoch) ++
+                resolve_begin_offset(AckedOffset),
       case brod:subscribe(Client, self(), Topic, Partition, Options) of
         {ok, ConsumerPid} ->
           Mref = erlang:monitor(process, ConsumerPid),
