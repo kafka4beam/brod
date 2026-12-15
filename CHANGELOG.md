@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.8.0
+
+- `brod:resolve_offset/3,4` can reuse a started client's leader connection
+  when given the client ID (an atom), or use a partition leader connection
+  PID directly. The `{Endpoints, ClientConfig}` form accepts boolean
+  shorthand such as `[query_api_versions]`.
+
 ## 4.7.2
 
 - Start `brod_group_subscriber_v2` from `earliest` when a partition's

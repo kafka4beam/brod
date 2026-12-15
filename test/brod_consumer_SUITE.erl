@@ -438,13 +438,19 @@ t_direct_fetch(Config) when is_list(Config) ->
   ok.
 
 t_resolve_offset(Config) when is_list(Config) ->
-  % Client = ?config(client),
+  Client = ?config(client),
+  ClientConfig = ?config(client_config),
   Topic = ?TOPIC,
   Partition = 0,
   {ok, Offset} = brod:resolve_offset(?HOSTS, Topic, Partition,
-                                     ?OFFSET_LATEST, ?config(client_config),
+                                     ?OFFSET_LATEST, ClientConfig,
                                      #{timeout => timer:seconds(45)}),
-  ?assert(is_integer(Offset)).
+  ?assert(is_integer(Offset)),
+  Bootstrap = {?HOSTS, [nolink | ClientConfig]},
+  ?assertEqual({ok, Offset}, brod:resolve_offset(Bootstrap, Topic, Partition)),
+  ?assertEqual({ok, Offset}, brod:resolve_offset(Client, Topic, Partition)),
+  {ok, Conn} = brod_client:get_leader_connection(Client, Topic, Partition),
+  ?assertEqual({ok, Offset}, brod:resolve_offset(Conn, Topic, Partition, latest)).
 
 t_fold(Config) when is_list(Config) ->
   Client = ?config(client),
