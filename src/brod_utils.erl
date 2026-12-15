@@ -1046,7 +1046,7 @@ is_batch([M | _]) when is_map(M) -> true;
 is_batch([T | _]) when is_tuple(T) -> true;
 is_batch(_) -> false.
 
-nolink(C) when is_list(C) -> [{nolink, true} | C];
+nolink(C) when is_list(C) -> [{nolink, true} | proplists:unfold(C)];
 nolink(C) when is_map(C) -> C#{nolink => true}.
 
 %% @doc Parallel map with timeout.
