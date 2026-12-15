@@ -199,9 +199,19 @@ resolve_offset(Hosts, Topic, Partition, Time, ConnCfg, KproOpts) ->
 
 %% @doc Resolve timestamp or semantic offset to real offset.
 %% The give pid should be the connection to partition leader broker.
--spec resolve_offset(pid(), topic(), partition(), offset_time()) ->
+-spec resolve_offset(connection() | brod:client_id() | brod:bootstrap(),
+                     topic(), partition(), offset_time()) ->
         {ok, offset()} | {error, any()}.
-resolve_offset(Pid, Topic, Partition, Time) ->
+resolve_offset(Hosts, Topic, Partition, Time) when is_list(Hosts) ->
+  resolve_offset(Hosts, Topic, Partition, Time, []);
+resolve_offset({Hosts, ConnCfg}, Topic, Partition, Time) ->
+  resolve_offset(Hosts, Topic, Partition, Time, ConnCfg);
+resolve_offset(Client, Topic, Partition, Time) when is_atom(Client) ->
+  case brod_client:get_leader_connection(Client, Topic, Partition) of
+    {ok, Conn} -> resolve_offset(Conn, Topic, Partition, Time);
+    {error, Reason} -> {error, Reason}
+  end;
+resolve_offset(Pid, Topic, Partition, Time) when is_pid(Pid) ->
   Req = brod_kafka_request:list_offsets(Pid, Topic, Partition, Time),
   case request_sync(Pid, Req) of
     {ok, #{error_code := EC}} when ?IS_ERROR(EC) ->
