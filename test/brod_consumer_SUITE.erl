@@ -51,7 +51,16 @@
         , t_stop_kill/1
         , t_smoke_list_groups/1
         , t_check_connectivity/1
+        , t_fenced_leader_epoch_shared_conn/1
+        , t_fenced_leader_epoch_own_conn/1
+        , t_stale_leader_shared_conn/1
+        , t_stale_leader_own_conn/1
+        , t_resubscribe_without_committed_leader_epoch/1
+        , t_resubscribe_without_committed_leader_epoch_shared_conn/1
         ]).
+
+%% logger handler callback
+-export([log/2]).
 
 
 -include_lib("common_test/include/ct.hrl").
@@ -575,10 +584,11 @@ t_consumer_max_bytes_too_small(Config) ->
   MaxBytes2 = size(Key) + ValueBytes,
   Tester = self(),
   F = fun(Conn, Topic, Partition1, BeginOffset, MaxWait,
-          MinBytes, MaxBytes, IsolationLevel) ->
+          MinBytes, MaxBytes, IsolationLevel, LeaderEpoch) ->
         Tester ! {max_bytes, MaxBytes},
         meck:passthrough([Conn, Topic, Partition1, BeginOffset,
-                          MaxWait, MinBytes, MaxBytes, IsolationLevel])
+                          MaxWait, MinBytes, MaxBytes, IsolationLevel,
+                          LeaderEpoch])
       end,
   %% Expect the fetch_request construction function called twice
   meck:expect(brod_kafka_request, fetch, F),
@@ -1141,6 +1151,348 @@ connect_txn_coordinator(TxnId, Config, RetriesLeft, _LastError) ->
     {error, Reason} ->
       timer:sleep(1000),
       connect_txn_coordinator(TxnId, Config, RetriesLeft - 1, Reason)
+  end.
+
+%% @doc A partition leader rejects fetch requests with an older leader epoch
+%% than its own (fenced_leader_epoch), e.g. from a consumer with stale
+%% metadata. The consumer looks up the leader again and continues from the
+%% same offset, without a restart and without an offset reset.
+%% Covers the case when the connection is shared with other partition workers.
+t_fenced_leader_epoch_shared_conn(kafka_version_match) ->
+  can_move_leader();
+t_fenced_leader_epoch_shared_conn(Config) when is_list(Config) ->
+  fenced_leader_epoch(Config, true).
+
+%% @doc Same as t_fenced_leader_epoch_shared_conn, but the consumer
+%% has its own connection to the partition leader.
+t_fenced_leader_epoch_own_conn(kafka_version_match) ->
+  can_move_leader();
+t_fenced_leader_epoch_own_conn(Config) when is_list(Config) ->
+  fenced_leader_epoch(Config, false).
+
+fenced_leader_epoch(Config, ShareConn) ->
+  ct:timetrap({seconds, 60}),
+  Client = ?config(client),
+  {Topic, Offsets} = prepare_leader_epoch_topic(Client),
+  %% Move the leader, so that there is an older leader epoch to use
+  Epoch = move_leader(Client, Topic),
+  ?assert(Epoch > 0),
+  %% The first leader lookup returns the old leader epoch
+  ok = mock_leader_epochs(ShareConn, [Epoch - 1]),
+  LogLevel = capture_fetch_errors(),
+  try
+    ConsumerPid = start_consumer(Client, Topic, ShareConn, hd(Offsets)),
+    ?WAIT({fetch_error, Topic, 0, ?fenced_leader_epoch}, ok),
+    %% The consumer is linked to this process: a restart fails the test.
+    %% All messages arrive from the subscribed offset on: no offset reset.
+    ?assertEqual(Offsets, receive_offsets(ConsumerPid, length(Offsets))),
+    ok = assert_no_fetch_error(ConsumerPid),
+    %% One lookup with the old epoch, then one that returns the real epoch
+    ?assertEqual([], ets:lookup_element(?MODULE, stale_epochs, 2)),
+    ok = brod_consumer:stop(ConsumerPid)
+  after
+    stop_capture_fetch_errors(LogLevel),
+    meck:unload(kpro),
+    ets:delete(?MODULE)
+  end.
+
+%% @doc A stale partition leader, which has not learned that another broker
+%% has become the leader, rejects fetch requests with a newer leader epoch
+%% than its own (unknown_leader_epoch). Here the newer epoch comes from a
+%% committed offset, given as a subscribe option.
+%% The consumer keeps its offset and waits until it finds the new leader,
+%% even when the leader lookup returns the stale leader with its old epoch.
+%% Covers the case when the connection is shared with other partition workers.
+t_stale_leader_shared_conn(kafka_version_match) ->
+  can_move_leader();
+t_stale_leader_shared_conn(Config) when is_list(Config) ->
+  stale_leader(Config, true).
+
+%% @doc Same as t_stale_leader_shared_conn, but the consumer
+%% has its own connection to the partition leader.
+t_stale_leader_own_conn(kafka_version_match) ->
+  can_move_leader();
+t_stale_leader_own_conn(Config) when is_list(Config) ->
+  stale_leader(Config, false).
+
+%% @doc A consumer keeps its connection across subscriptions.
+%% Without a committed leader epoch to fence a stale leader with,
+%% it looks up the partition leader again on subscribe, and reconnects
+%% if the leader has moved.
+t_resubscribe_without_committed_leader_epoch(Config) when is_list(Config) ->
+  Client = ?config(client),
+  {Topic, [Offset | _]} = prepare_leader_epoch_topic(Client),
+  ConsumerPid = start_consumer(Client, Topic, false, Offset),
+  ResubscribeWith =
+    fun(Options) ->
+        ok = brod_consumer:unsubscribe(ConsumerPid, self()),
+        ok = brod_consumer:subscribe(ConsumerPid, self(),
+                                     [{begin_offset, Offset} | Options]),
+        brod_consumer:get_connection(ConsumerPid)
+    end,
+  Resubscribe = fun() -> ResubscribeWith([]) end,
+  Conn1 = brod_consumer:get_connection(ConsumerPid),
+  meck:new(kpro, [passthrough, no_link]),
+  try
+    %% no committed leader epoch, the leader has not moved:
+    %% the connection is kept
+    ?assertEqual(Conn1, Resubscribe()),
+    ?assertEqual(1, meck:num_calls(kpro, discover_partition_leader, '_')),
+    %% the lookup fails: the connection is kept
+    meck:expect(kpro, discover_partition_leader,
+                fun(_, _, _, _) -> {error, timeout} end),
+    ?assertEqual(Conn1, Resubscribe()),
+    %% the leader has moved: a new connection to the leader
+    meck:expect(kpro, discover_partition_leader,
+                fun(_, _, _, _) -> {ok, {<<"moved.example">>, 9092}} end),
+    Mref = erlang:monitor(process, Conn1),
+    Conn2 = Resubscribe(),
+    ?assert(is_pid(Conn2)),
+    ?assertNotEqual(Conn1, Conn2),
+    %% the old connection, owned by the consumer, is closed
+    ?WAIT({'DOWN', Mref, process, Conn1, _}, ok),
+    %% committed leader epoch known: no lookup, the connection is kept
+    LeaderEpoch = max(0, leader_epoch(Client, Topic)),
+    meck:reset(kpro),
+    ?assertEqual(Conn2,
+                 ResubscribeWith([{leader_epoch, LeaderEpoch}])),
+    ?assertEqual(0, meck:num_calls(kpro, discover_partition_leader, '_'))
+  after
+    meck:unload(kpro)
+  end,
+  ok = brod_consumer:stop(ConsumerPid).
+
+%% @doc Same as t_resubscribe_without_committed_leader_epoch, but the
+%% consumer uses the client's connection to the leader.
+t_resubscribe_without_committed_leader_epoch_shared_conn(Config)
+  when is_list(Config) ->
+  Client = ?config(client),
+  {Topic, [Offset | _]} = prepare_leader_epoch_topic(Client),
+  ConsumerPid = start_consumer(Client, Topic, true, Offset),
+  ResubscribeWith =
+    fun(Options) ->
+        ok = brod_consumer:unsubscribe(ConsumerPid, self()),
+        ok = brod_consumer:subscribe(ConsumerPid, self(),
+                                     [{begin_offset, Offset} | Options]),
+        brod_consumer:get_connection(ConsumerPid)
+    end,
+  Resubscribe = fun() -> ResubscribeWith([]) end,
+  Conn = brod_consumer:get_connection(ConsumerPid),
+  ?assert(is_pid(Conn)),
+  meck:new(brod_client, [passthrough, no_link]),
+  try
+    %% no committed leader epoch, the leader has not moved:
+    %% the connection is kept
+    ?assertEqual(Conn, Resubscribe()),
+    ?assertEqual(1, meck:num_calls(brod_client, get_leader_connection, '_')),
+    %% the lookup fails: the connection is kept
+    meck:expect(brod_client, get_leader_connection,
+                fun(_, _, _) -> {error, timeout} end),
+    ?assertEqual(Conn, Resubscribe()),
+    %% committed leader epoch known: no lookup, the connection is kept
+    LeaderEpoch = max(0, leader_epoch(Client, Topic)),
+    meck:reset(brod_client),
+    ?assertEqual(Conn, ResubscribeWith([{leader_epoch, LeaderEpoch}])),
+    ?assertEqual(0, meck:num_calls(brod_client, get_leader_connection, '_'))
+  after
+    meck:unload(brod_client)
+  end,
+  ok = brod_consumer:stop(ConsumerPid).
+
+stale_leader(Config, ShareConn) ->
+  ct:timetrap({seconds, 60}),
+  Client = ?config(client),
+  {Topic, Offsets} = prepare_leader_epoch_topic(Client),
+  Epoch = leader_epoch(Client, Topic),
+  LogLevel = capture_fetch_errors(),
+  try
+    %% Another group member consumed from a newer leader and committed
+    %% an offset with the newer leader epoch.
+    ConsumerPid = start_consumer(Client, Topic, ShareConn, hd(Offsets),
+                                 [{leader_epoch, Epoch + 1}]),
+    %% The leader lookup keeps finding the old leader with the old epoch,
+    %% the consumer keeps sending the newer one.
+    ?WAIT({fetch_error, Topic, 0, ?unknown_leader_epoch}, ok),
+    ?WAIT({fetch_error, Topic, 0, ?unknown_leader_epoch}, ok),
+    ?WAIT({fetch_error, Topic, 0, ?unknown_leader_epoch}, ok),
+    %% Reconnecting does not leak connections owned by the consumer
+    {links, Links} = erlang:process_info(ConsumerPid, links),
+    ?assert(length(Links -- [self()]) =< 1),
+    receive
+      {ConsumerPid, Msg} -> ct:fail("unexpected message: ~p", [Msg])
+    after 0 ->
+      ok
+    end,
+    %% The new leader takes over
+    ?assert(move_leader(Client, Topic) > Epoch),
+    %% All messages arrive from the subscribed offset on: no offset reset.
+    ?assertEqual(Offsets, receive_offsets(ConsumerPid, length(Offsets))),
+    ok = assert_no_fetch_error(ConsumerPid),
+    ok = brod_consumer:stop(ConsumerPid)
+  after
+    stop_capture_fetch_errors(LogLevel)
+  end.
+
+%% Leader epochs are in Kafka 2.1 and later (Fetch v9, Metadata v7),
+%% AlterPartitionReassignments in 2.4 and later.
+can_move_leader() ->
+  kafka_test_helper:kafka_version() >= {2, 4}.
+
+%% Create a topic with one partition and one replica,
+%% and produce some messages to it.
+prepare_leader_epoch_topic(Client) ->
+  Topic = iolist_to_binary(["brod_consumer_SUITE_leader_epoch_",
+                            integer_to_list(rand())]),
+  0 = kafka_test_helper:create_topic(Topic, 1, 1),
+  ok = brod:start_producer(Client, Topic, []),
+  ProduceFun =
+    fun(I) ->
+        Value = Key = integer_to_binary(I),
+        {ok, Offset} = ?RETRY(brod:produce_sync_offset(Client, Topic, 0,
+                                                       Key, Value), 10),
+        Offset
+    end,
+  {Topic, lists:map(ProduceFun, lists:seq(1, 5))}.
+
+start_consumer(Client, Topic, ShareConn, BeginOffset) ->
+  start_consumer(Client, Topic, ShareConn, BeginOffset, []).
+
+start_consumer(Client, Topic, ShareConn, BeginOffset, Options) ->
+  ConsumerCfg = [{share_leader_conn, ShareConn} | consumer_config()],
+  {ok, ConsumerPid} =
+    brod_consumer:start_link(whereis(Client), Topic, 0, ConsumerCfg),
+  ok = brod_consumer:subscribe(ConsumerPid, self(),
+                               [{begin_offset, BeginOffset} | Options]),
+  ConsumerPid.
+
+leader_epoch(Client, Topic) ->
+  {ok, {_Conn, Epoch}} =
+    brod_client:get_leader_connection_and_epoch(Client, Topic, 0),
+  Epoch.
+
+%% Move partition 0 of the topic to another broker.
+%% Return the new leader epoch.
+move_leader(Client, Topic) ->
+  {ok, Metadata} = brod_client:get_metadata(Client, Topic),
+  [TopicMetadata] = kpro:find(topics, Metadata),
+  [PartitionMetadata] = kpro:find(partitions, TopicMetadata),
+  Leader = kpro:find(leader_id, PartitionMetadata),
+  NewLeader = hd([kpro:find(node_id, B) || B <- kpro:find(brokers, Metadata),
+                                           kpro:find(node_id, B) =/= Leader]),
+  Epoch0 = leader_epoch(Client, Topic),
+  Body = #{ timeout_ms => 10000
+          , topics => [#{ name => Topic
+                        , partitions => [#{ partition_index => 0
+                                          , replicas => [NewLeader]
+                                          }]
+                        }]
+          },
+  Req = kpro:make_request(alter_partition_reassignments, 0, Body),
+  {ok, Controller} = kpro:connect_controller(?HOSTS, #{}),
+  try
+    {ok, #kpro_rsp{msg = Rsp}} = kpro:request_sync(Controller, Req, 10000),
+    ?assertMatch(#{ error_code := no_error
+                  , responses := [#{partitions := [#{error_code := no_error}]}]
+                  }, Rsp)
+  after
+    kpro:close_connection(Controller)
+  end,
+  %% Wait until the new leader is in the metadata and serves fetches:
+  %% right after the move it may still answer not_leader_for_partition.
+  WaitFun =
+    fun() ->
+        case brod_client:get_leader_connection_and_epoch(Client, Topic, 0) of
+          {ok, {Conn, Epoch}} when Epoch > Epoch0 ->
+            case brod:fetch(Conn, Topic, 0, 0) of
+              {ok, _} -> {ok, Epoch};
+              {error, Reason} -> {error, Reason}
+            end;
+          _ ->
+            {error, Epoch0}
+        end
+    end,
+  {ok, Epoch} = ?RETRY(WaitFun(), 30),
+  ct:pal("~s-0 moved from broker ~p to ~p, leader epoch ~p -> ~p",
+         [Topic, Leader, NewLeader, Epoch0, Epoch]),
+  Epoch.
+
+%% Replace the leader epoch in the next leader lookups with the given ones.
+mock_leader_epochs(ShareConn, StaleEpochs) ->
+  ?MODULE = ets:new(?MODULE, [named_table, public]),
+  true = ets:insert(?MODULE, {stale_epochs, StaleEpochs}),
+  ok = meck:new(kpro, [passthrough, no_link]),
+  case ShareConn of
+    true ->
+      %% brod_client looks up the leader for consumers that share
+      %% its connections
+      meck:expect(kpro, discover_partition_leader_with_epoch,
+                  fun(Conn, Topic, Partition, Timeout) ->
+                      use_stale_epoch(
+                        meck:passthrough([Conn, Topic, Partition, Timeout]))
+                  end);
+    false ->
+      meck:expect(kpro, connect_partition_leader_with_epoch,
+                  fun(Endpoints, ConnCfg, Topic, Partition) ->
+                      use_stale_epoch(
+                        meck:passthrough([Endpoints, ConnCfg, Topic,
+                                          Partition]))
+                  end)
+  end.
+
+use_stale_epoch({ok, {LeaderOrConn, Epoch}}) ->
+  case ets:lookup_element(?MODULE, stale_epochs, 2) of
+    [StaleEpoch | Rest] ->
+      true = ets:insert(?MODULE, {stale_epochs, Rest}),
+      ct:pal("leader epoch ~p replaced with ~p", [Epoch, StaleEpoch]),
+      {ok, {LeaderOrConn, StaleEpoch}};
+    [] ->
+      {ok, {LeaderOrConn, Epoch}}
+  end;
+use_stale_epoch(Error) ->
+  Error.
+
+%% Fetch errors handled by the consumer never reach the subscriber.
+assert_no_fetch_error(ConsumerPid) ->
+  receive
+    {ConsumerPid, #kafka_fetch_error{} = FetchError} ->
+      ct:fail("unexpected fetch error: ~p", [FetchError])
+  after 0 ->
+    ok
+  end.
+
+%% Send the consumer's fetch errors to this process.
+%% Return the previous primary log level.
+capture_fetch_errors() ->
+  #{level := Level} = logger:get_primary_config(),
+  ok = logger:set_primary_config(level, info),
+  ok = logger:add_handler(?MODULE, ?MODULE,
+                          #{config => #{pid => self()}, level => info}),
+  Level.
+
+stop_capture_fetch_errors(LogLevel) ->
+  ok = logger:remove_handler(?MODULE),
+  ok = logger:set_primary_config(level, LogLevel).
+
+log(#{msg := {"Fetch error ~s-~p: ~p", [Topic, Partition, ErrorCode]}},
+    #{config := #{pid := Pid}}) ->
+  Pid ! {fetch_error, Topic, Partition, ErrorCode},
+  ok;
+log(_Event, _Config) ->
+  ok.
+
+receive_offsets(ConsumerPid, Count) ->
+  receive_offsets(ConsumerPid, Count, []).
+
+receive_offsets(_ConsumerPid, Count, Acc) when length(Acc) >= Count ->
+  lists:sublist(Acc, Count);
+receive_offsets(ConsumerPid, Count, Acc) ->
+  receive
+    {ConsumerPid, #kafka_message_set{messages = Msgs}} ->
+      Offsets = [O || #kafka_message{offset = O} <- Msgs],
+      ok = brod:consume_ack(ConsumerPid, lists:last(Offsets)),
+      receive_offsets(ConsumerPid, Count, Acc ++ Offsets)
+  after 5000 ->
+    error({timeout, Acc})
   end.
 
 consumer_config() -> [{max_wait_time, 1000}, {sleep_timeout, 10}].
