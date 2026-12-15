@@ -6,6 +6,9 @@
   when given the client ID (an atom), or use a partition leader connection
   PID directly. The `{Endpoints, ClientConfig}` form accepts boolean
   shorthand such as `[query_api_versions]`.
+- Bump `kafka_protocol` from 4.3.10 to 4.3.11. When the broker closes
+  the socket during SASL reauthentication, the connection process exits with
+  `{shutdown, {sasl_reauthentication_failed, {API, closed}}}`.
 
 ## 4.7.2
 
