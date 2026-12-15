@@ -24,26 +24,20 @@
 %%  <li>A partition consumer records the leader epochs of the record batches
 %%      it fetches, with the offset where each epoch starts.</li>
 %%  <li>A group coordinator looks up the leader epoch of the last consumed
-%%      record when it commits an offset (`committed_leader_epoch'),
-%%      and records the leader epoch of the committed offsets it fetches.</li>
-%%  <li>A partition consumer uses the leader epoch of the committed offset
-%%      as the lowest leader epoch to send in fetch requests.</li>
+%%      record when it commits an offset (`committed_leader_epoch').</li>
 %% </ul>
 %%
-%% With the committed leader epoch in fetch requests, a stale partition
-%% leader, which has not learned about a newer leader, rejects the requests
-%% with `unknown_leader_epoch', even if the stale leader itself was asked
-%% for the partition metadata.
+%% These are facts about the partition's log, the same for every consumer
+%% group. The leader epoch of a group's committed offset is not kept here:
+%% it comes with the group's assignment, see `#brod_received_assignment{}'.
 %%
 %% As in the Java client, the epochs of fetched batches are only used to
 %% commit offsets, not as the lowest epoch to fetch with.
 -module(brod_leader_epochs).
 
 -export([ new/0
-        , committed/4
         , fetched/5
         , epoch_at/4
-        , committed_epoch/3
         ]).
 
 -export_type([ table/0
@@ -59,24 +53,12 @@
 %% committed offsets are close to the fetched offsets.
 -define(MAX_FETCHED_EPOCHS, 16).
 
--define(COMMITTED_KEY(Topic, Partition), {committed, Topic, Partition}).
 -define(FETCHED_KEY(Topic, Partition), {fetched, Topic, Partition}).
 
 %% @doc Create a new table, owned by the calling process.
 -spec new() -> table().
 new() ->
   ets:new(?MODULE, [set, public, {read_concurrency, true}]).
-
-%% @doc Record the leader epoch of a committed offset.
-%% `-1' (the offset was committed without a leader epoch)
-%% forgets the epoch of an earlier committed offset.
--spec committed(table(), topic(), partition(), leader_epoch()) -> ok.
-committed(Tab, Topic, Partition, LeaderEpoch) when LeaderEpoch < 0 ->
-  true = ets:delete(Tab, ?COMMITTED_KEY(Topic, Partition)),
-  ok;
-committed(Tab, Topic, Partition, LeaderEpoch) ->
-  true = ets:insert(Tab, {?COMMITTED_KEY(Topic, Partition), LeaderEpoch}),
-  ok.
 
 %% @doc Record the leader epoch of a fetched record batch,
 %% given the offset of the first record in the batch.
@@ -109,15 +91,6 @@ fetched(Tab, Topic, Partition, Offset, LeaderEpoch) ->
 -spec epoch_at(table(), topic(), partition(), offset()) -> leader_epoch().
 epoch_at(Tab, Topic, Partition, Offset) ->
   epoch_at(lookup_fetched(Tab, Topic, Partition), Offset).
-
-%% @doc Return the leader epoch of the committed offset,
-%% or `-1' if unknown.
--spec committed_epoch(table(), topic(), partition()) -> leader_epoch().
-committed_epoch(Tab, Topic, Partition) ->
-  case ets:lookup(Tab, ?COMMITTED_KEY(Topic, Partition)) of
-    [{_, Epoch}] -> Epoch;
-    [] -> -1
-  end.
 
 %%%_* Internal functions =======================================================
 
@@ -199,23 +172,6 @@ fetched_max_test() ->
   %% epochs 1-4 (offsets 10-49) are forgotten
   ?assertEqual(-1, epoch_at(Tab, ?T, 0, 49)),
   ?assertEqual(5, epoch_at(Tab, ?T, 0, 50)),
-  ets:delete(Tab).
-
-committed_test() ->
-  Tab = new(),
-  ok = committed(Tab, ?T, 0, -1),
-  ?assertEqual(-1, committed_epoch(Tab, ?T, 0)),
-  ok = committed(Tab, ?T, 0, 153),
-  ?assertEqual(153, committed_epoch(Tab, ?T, 0)),
-  ?assertEqual(-1, committed_epoch(Tab, ?T, 1)),
-  %% the committed epoch is not the epoch of fetched records,
-  %% and fetched records do not change the committed epoch
-  ?assertEqual(-1, epoch_at(Tab, ?T, 0, 100)),
-  ok = fetched(Tab, ?T, 0, 200, 154),
-  ?assertEqual(153, committed_epoch(Tab, ?T, 0)),
-  %% an offset committed without an epoch replaces the committed epoch
-  ok = committed(Tab, ?T, 0, -1),
-  ?assertEqual(-1, committed_epoch(Tab, ?T, 0)),
   ets:delete(Tab).
 
 -endif.

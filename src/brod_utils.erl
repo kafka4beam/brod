@@ -63,6 +63,7 @@
         , resolve_offset/6
         , stats/1
         , kpro_connection_options/1
+        , leader_epoch_option/1
         , pmap/3
         ]).
 
@@ -220,6 +221,16 @@ is_normal_reason(_)             -> false.
 
 is_pid_alive(Pid) ->
   is_pid(Pid) andalso is_process_alive(Pid).
+
+%% @doc Subscribe options for the leader epoch of a committed offset,
+%% none if unknown (-1).
+-spec leader_epoch_option(kpro:leader_epoch()) ->
+        [{leader_epoch, kpro:leader_epoch()}].
+leader_epoch_option(LeaderEpoch) when is_integer(LeaderEpoch),
+                                      LeaderEpoch >= 0 ->
+  [{leader_epoch, LeaderEpoch}];
+leader_epoch_option(_) ->
+  [].
 
 %% @doc Get now timestamp, and format as UTC string.
 -spec os_time_utc_str() -> string().

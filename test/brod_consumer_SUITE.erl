@@ -1197,7 +1197,7 @@ fenced_leader_epoch(Config, ShareConn) ->
 %% @doc A stale partition leader, which has not learned that another broker
 %% has become the leader, rejects fetch requests with a newer leader epoch
 %% than its own (unknown_leader_epoch). Here the newer epoch comes from a
-%% committed offset: the group coordinator records it in the client.
+%% committed offset, given as a subscribe option.
 %% The consumer keeps its offset and waits until it finds the new leader,
 %% even when the leader lookup returns the stale leader with its old epoch.
 %% Covers the case when the connection is shared with other partition workers.
@@ -1218,13 +1218,12 @@ stale_leader(Config, ShareConn) ->
   Client = ?config(client),
   {Topic, Offsets} = prepare_leader_epoch_topic(Client),
   Epoch = leader_epoch(Client, Topic),
-  %% Another group member consumed from a newer leader and committed
-  %% an offset with the newer leader epoch.
-  {ok, Tab} = brod_client:get_leader_epochs(Client),
-  ok = brod_leader_epochs:committed(Tab, Topic, 0, Epoch + 1),
   LogLevel = capture_fetch_errors(),
   try
-    ConsumerPid = start_consumer(Client, Topic, ShareConn, hd(Offsets)),
+    %% Another group member consumed from a newer leader and committed
+    %% an offset with the newer leader epoch.
+    ConsumerPid = start_consumer(Client, Topic, ShareConn, hd(Offsets),
+                                 [{leader_epoch, Epoch + 1}]),
     %% The leader lookup keeps finding the old leader with the old epoch,
     %% the consumer keeps sending the newer one.
     ?WAIT({fetch_error, Topic, 0, ?unknown_leader_epoch}, ok),
@@ -1270,11 +1269,14 @@ prepare_leader_epoch_topic(Client) ->
   {Topic, lists:map(ProduceFun, lists:seq(1, 5))}.
 
 start_consumer(Client, Topic, ShareConn, BeginOffset) ->
+  start_consumer(Client, Topic, ShareConn, BeginOffset, []).
+
+start_consumer(Client, Topic, ShareConn, BeginOffset, Options) ->
   ConsumerCfg = [{share_leader_conn, ShareConn} | consumer_config()],
   {ok, ConsumerPid} =
     brod_consumer:start_link(whereis(Client), Topic, 0, ConsumerCfg),
   ok = brod_consumer:subscribe(ConsumerPid, self(),
-                               [{begin_offset, BeginOffset}]),
+                               [{begin_offset, BeginOffset} | Options]),
   ConsumerPid.
 
 leader_epoch(Client, Topic) ->

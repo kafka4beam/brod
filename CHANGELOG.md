@@ -23,9 +23,16 @@
     keeps the old epoch and gets `unknown_leader_epoch` until its client
     restarts.
   - Group coordinators commit the leader epoch of the last consumed record
-    as `committed_leader_epoch` (OffsetCommit v6+), and read it back
-    (OffsetFetch v5+), when the partition consumers and the coordinator use
-    the same client. `brod:fetch_committed_offsets/2,3` results now include
+    as `committed_leader_epoch` (OffsetCommit v6+), when the partition
+    consumers and the coordinator use the same client. They read it back
+    (OffsetFetch v5+) and pass it with the assignment, in the new
+    `leader_epoch` field of `#brod_received_assignment{}`.
+    `brod_group_subscriber` and `brod_group_subscriber_v2` pass it to the
+    partition consumer with the new `leader_epoch` subscribe option.
+    Custom group members can do the same.
+  - The `init/2` callback of `brod_topic_subscriber` can return committed
+    offsets with their leader epoch, `{Partition, Offset, LeaderEpoch}`.
+  - `brod:fetch_committed_offsets/2,3` results now include
     `committed_leader_epoch` too.
   - Leader epochs need Kafka 2.1 or later (Fetch v9, Metadata v7,
     OffsetCommit v6, OffsetFetch v5). Older brokers keep getting `-1`,

@@ -952,20 +952,21 @@ format_assignments(Assignments) ->
       fun(#brod_received_assignment{ topic        = Topic
                                    , partition    = Partition
                                    , begin_offset = Offset
+                                   , leader_epoch = LeaderEpoch
                                    }) ->
-          {Topic, {Partition, Offset}}
+          {Topic, {Partition, Offset, LeaderEpoch}}
       end, Assignments),
   lists:map(
     fun({Topic, Partitions}) ->
       ["\n  ", Topic, ":", format_partition_assignments(Partitions) ]
     end, Groupped).
 
--spec format_partition_assignments([{brod:partition(), brod:offset()}]) ->
-                                      iodata().
+-spec format_partition_assignments(
+        [{brod:partition(), brod:offset(), kpro:leader_epoch()}]) -> iodata().
 format_partition_assignments([]) -> [];
-format_partition_assignments([{Partition, BeginOffset} | Rest]) ->
-  [ io_lib:format("\n    partition=~p begin_offset=~p",
-                  [Partition, BeginOffset])
+format_partition_assignments([{Partition, BeginOffset, LeaderEpoch} | Rest]) ->
+  [ io_lib:format("\n    partition=~p begin_offset=~p leader_epoch=~p",
+                  [Partition, BeginOffset, LeaderEpoch])
   , format_partition_assignments(Rest)
   ].
 
@@ -1242,9 +1243,12 @@ get_topic_assignments(#state{} = State, Assignment) ->
 
 %% Fetch committed offsets from kafka,
 %% or call the consumer callback to read committed offsets.
+%% Offsets committed to Kafka come with their leader epoch (KIP-320).
 -spec get_committed_offsets(state(), [{brod:topic(), brod:partition()}]) ->
         [{{brod:topic(), brod:partition()},
-          brod:offset() | {begin_offset, brod:offset_time()} | ?undef}].
+          brod:offset() | {begin_offset, brod:offset_time()} | ?undef}
+         | {{brod:topic(), brod:partition()}, brod:offset(),
+            kpro:leader_epoch()}].
 get_committed_offsets(#state{ offset_commit_policy = consumer_managed
                             , member_pid           = MemberPid
                             , member_module        = MemberModule
@@ -1254,7 +1258,6 @@ get_committed_offsets(#state{ offset_commit_policy = consumer_managed
 get_committed_offsets(#state{ offset_commit_policy = commit_to_kafka_v2
                             , groupId              = GroupId
                             , connection           = Conn
-                            , client               = Client
                             }, TopicPartitions) ->
   GrouppedPartitions = brod_utils:group_per_key(TopicPartitions),
   Req = brod_kafka_request:offset_fetch(Conn, GroupId, GrouppedPartitions),
@@ -1262,16 +1265,6 @@ get_committed_offsets(#state{ offset_commit_policy = commit_to_kafka_v2
   %% error_code is introduced in version 2
   ?ESCALATE_EC(kpro:find(error_code, RspBody, ?no_error)),
   TopicOffsets = kpro:find(topics, RspBody),
-  %% Leader epochs of committed offsets (offset_fetch v5 or later) are
-  %% recorded in the client, so that the partition consumers do not
-  %% fetch with an older leader epoch than the one the group has seen.
-  RecordEpochFun =
-    case brod_client:get_leader_epochs(Client) of
-      {ok, Tab} ->
-        fun(T, P, Epoch) -> brod_leader_epochs:committed(Tab, T, P, Epoch) end;
-      {error, _} ->
-        fun(_T, _P, _Epoch) -> ok end
-    end,
   CommittedOffsets0 =
     lists:map(
       fun(TopicOffset) ->
@@ -1294,10 +1287,10 @@ get_committed_offsets(#state{ offset_commit_policy = commit_to_kafka_v2
                 [{{Topic, Partition}, ?undef} | Acc];
               false ->
                 Offset = maybe_upgrade_from_roundrobin_v1(Offset0, Metadata),
+                %% In offset_fetch v5 or later, -1 if unknown
                 LeaderEpoch =
                   kpro:find(committed_leader_epoch, PartitionOffset, -1),
-                ok = RecordEpochFun(Topic, Partition, LeaderEpoch),
-                [{{Topic, Partition}, Offset} | Acc]
+                [{{Topic, Partition}, Offset, LeaderEpoch} | Acc]
             end
           end, [], PartitionOffsets)
       end, TopicOffsets),
@@ -1305,43 +1298,45 @@ get_committed_offsets(#state{ offset_commit_policy = commit_to_kafka_v2
 
 -spec resolve_begin_offsets(
         [TP],
-        [{TP, brod:offset() | {begin_offset, brod:offset_time()} | ?undef}],
+        [{TP, brod:offset() | {begin_offset, brod:offset_time()} | ?undef}
+         | {TP, brod:offset(), kpro:leader_epoch()}],
         boolean()) ->
           brod:received_assignments()
             when TP :: {brod:topic(), brod:partition()}.
 resolve_begin_offsets([], _CommittedOffsets, _IsConsumerManaged) -> [];
 resolve_begin_offsets([{Topic, Partition} | Rest], CommittedOffsets,
                       IsConsumerManaged) ->
-  BeginOffset =
+  {BeginOffset, LeaderEpoch} =
     case lists:keyfind({Topic, Partition}, 1, CommittedOffsets) of
       {_, ?undef} ->
         %% No committed offset (OffsetFetch returned -1, or the
         %% consumer_managed callback returned ?undef explicitly). The
         %% subscriber will resolve via the consumer config begin_offset /
         %% offset_reset_policy.
-        ?undef;
+        {?undef, -1};
       {_, {begin_offset, Offset}} ->
         %% already resolved
-        resolve_special_offset(Offset);
+        {resolve_special_offset(Offset), -1};
       {_, Offset} when IsConsumerManaged ->
         %% roundrobin_v2 is only for kafka commits
         %% for consumer managed offsets, it's still acked offsets
         %% therefore we need to +1 as begin_offset
-        Offset + 1;
-      {_, Offset} ->
+        {Offset + 1, -1};
+      {_, Offset, Epoch} when not IsConsumerManaged ->
         %% offsets committed to kafka is already begin_offset
         %% since the introduction of 'roundrobin_v2' protocol
-        Offset;
+        {Offset, Epoch};
       false ->
         %% Partition missing from the result. Kafka omits partitions
         %% with no committed offset in some response versions, so this
         %% has the same "no committed offset" meaning.
-        ?undef
+        {?undef, -1}
     end,
   Assignment =
     #brod_received_assignment{ topic        = Topic
                              , partition    = Partition
                              , begin_offset = BeginOffset
+                             , leader_epoch = LeaderEpoch
                              },
   [ Assignment
   | resolve_begin_offsets(Rest, CommittedOffsets, IsConsumerManaged)

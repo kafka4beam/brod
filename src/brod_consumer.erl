@@ -245,6 +245,16 @@ start_link(Bootstrap, Topic, Partition, Config) ->
 %%     requests behind it may get blocked until `max_wait_time' expires
 %%     for the oldest one</li>
 %%
+%%  <li>`leader_epoch': (optional, default = `-1')
+%%
+%%     A lower bound for the partition leader epoch (KIP-320), usually
+%%     the leader epoch of the committed offset of a consumer group,
+%%     i.e. of the record before `begin_offset'. The consumer never
+%%     fetches with an older leader epoch, so a stale partition leader,
+%%     which has not learned about a newer leader, can not serve the
+%%     fetch requests. Only used as a subscribe option. `-1' if
+%%     unknown</li>
+%%
 %% </ul>
 %% @end
 -spec start_link(pid() | brod:bootstrap(),
@@ -856,9 +866,8 @@ handle_subscribe_call(Pid, Options,
       %% always reset buffer to fetch again
       State3 = reset_buffer(State2),
       State4 = State3#state{is_suspended = false},
-      %% The group coordinator may have learned a newer leader epoch
-      %% from the committed offset of a new assignment.
-      State5 = update_leader_epoch_from_client(State4),
+      %% A committed offset may come with a newer leader epoch
+      State5 = update_leader_epoch(State4, leader_epoch_option(Options)),
       State  = maybe_send_fetch_request(State5),
       {reply, ok, State};
     {error, Reason} ->
@@ -1019,16 +1028,12 @@ handle_batch_leader_epochs(Batches, State0) ->
       State
   end.
 
-%% Take the leader epoch of the committed offset, if the client knows it.
--spec update_leader_epoch_from_client(state()) -> state().
-update_leader_epoch_from_client(State0) ->
-  case ensure_leader_epochs(State0) of
-    #state{leader_epochs = ?undef} = State ->
-      State;
-    #state{leader_epochs = Tab, topic = Topic, partition = Partition} = State ->
-      update_leader_epoch(State,
-                          brod_leader_epochs:committed_epoch(Tab, Topic,
-                                                            Partition))
+%% The `leader_epoch' subscribe option, -1 if not given or invalid
+-spec leader_epoch_option(config()) -> kpro:leader_epoch().
+leader_epoch_option(Options) ->
+  case proplists:get_value(leader_epoch, Options, -1) of
+    Epoch when is_integer(Epoch) -> Epoch;
+    _ -> -1
   end.
 
 -spec update_leader_epoch(state(), kpro:leader_epoch()) -> state().

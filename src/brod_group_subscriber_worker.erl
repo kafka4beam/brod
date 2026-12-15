@@ -29,6 +29,7 @@
          , topic        := brod:topic()
          , partition    := brod:partition()
          , begin_offset := brod:offset() | ?undef
+         , leader_epoch := kpro:leader_epoch()
          , cb_module    := module()
          , cb_config    := term()
          , commit_fun   := brod_group_subscriber_v2:commit_fun()
@@ -53,6 +54,7 @@ init(Topic, StartOpts) ->
    , cb_config    := CbConfig
    , partition    := Partition
    , begin_offset := BeginOffset
+   , leader_epoch := LeaderEpoch
    , commit_fun   := CommitFun
    } = StartOpts,
   InitInfo = maps:with( [topic, partition, group_id, commit_fun, ack_fun]
@@ -68,7 +70,9 @@ init(Topic, StartOpts) ->
                 , cb_state      = CbState
                 , commit_fun    = CommitFun
                 },
-  CommittedOffsets = resolve_committed_offsets(Topic, Partition, BeginOffset),
+  CommittedOffsets =
+    add_leader_epoch(resolve_committed_offsets(Topic, Partition, BeginOffset),
+                     LeaderEpoch),
   {ok, CommittedOffsets, State}.
 
 
@@ -116,6 +120,13 @@ get_last_offset(#kafka_message_set{messages = Messages}) ->
   #kafka_message{offset = Offset} = lists:last(Messages),
   Offset.
 
+
+%% Add the leader epoch of the committed offset (KIP-320), if known.
+add_leader_epoch(CommittedOffsets, LeaderEpoch) when is_integer(LeaderEpoch),
+                                                     LeaderEpoch >= 0 ->
+  [{Partition, Offset, LeaderEpoch} || {Partition, Offset} <- CommittedOffsets];
+add_leader_epoch(CommittedOffsets, _LeaderEpoch) ->
+  CommittedOffsets.
 
 resolve_committed_offsets(_T, _P, ?undef) ->
   %% the default begin offset in consumer config will be used

@@ -607,9 +607,9 @@ t_fenced_static_member_stops(Config) when is_list(Config) ->
   end.
 
 %% The leader epoch of the last consumed record is committed with the
-%% offset (KIP-320), and the next member of the group learns it from the
-%% committed offset. Its partition consumers then do not accept a leader
-%% with an older leader epoch.
+%% offset (KIP-320), and the next member of the group gets it with its
+%% assignment, to pass to its partition consumers. They then do not accept
+%% a leader with an older leader epoch.
 t_commit_leader_epoch(Config) when is_list(Config) ->
   %% committed_leader_epoch is in offset_commit v6 and offset_fetch v5
   case kafka_test_helper:kafka_version() of
@@ -652,18 +652,26 @@ commit_leader_epoch() ->
   ?assertMatch(#{ committed_offset := Next
                 , committed_leader_epoch := LeaderEpoch
                 } when Next =:= Offset + 1, Partition),
-  %% A new member of the group (with another client) learns the leader epoch
-  {ok, Tab} = brod_client:get_leader_epochs(?OTHER_CLIENT_ID),
-  ?assertEqual(-1, brod_leader_epochs:committed_epoch(Tab, ?TOPIC, ?PARTITION)),
-  {ok, Coordinator2} =
+  %% A new member of the group (with another client) gets the leader epoch
+  %% with its assignment. A group with no committed offset gets -1.
+  ?assertEqual(-1, assigned_leader_epoch(unique_group_id("no-commit"), 2)),
+  ?assertEqual(LeaderEpoch, assigned_leader_epoch(GroupId, 3)).
+
+assigned_leader_epoch(GroupId, Count) ->
+  {ok, Coordinator} =
     brod_group_coordinator:start_link(?OTHER_CLIENT_ID, GroupId, [?TOPIC],
-                                      [], ?MODULE, {self(), 2}),
-  ?assert_receive({assignments_revoked, 2}, ok),
-  Coordinator2 ! continue,
-  ?assert_receive({assignments_received, 2, _, _}, ok),
-  ?assertEqual(LeaderEpoch, brod_leader_epochs:committed_epoch(Tab, ?TOPIC, ?PARTITION)),
-  unlink(Coordinator2),
-  ok = brod_group_coordinator:stop(Coordinator2).
+                                      [], ?MODULE, {self(), Count}),
+  ?assert_receive({assignments_revoked, Count}, ok),
+  Coordinator ! continue,
+  Assignments = ?assert_receive({assignments_received, Count, _, A}, A),
+  [LeaderEpoch] =
+    [E || #brod_received_assignment{ topic        = ?TOPIC
+                                   , partition    = ?PARTITION
+                                   , leader_epoch = E
+                                   } <- Assignments],
+  unlink(Coordinator),
+  ok = brod_group_coordinator:stop(Coordinator),
+  LeaderEpoch.
 
 unique_group_id(Suffix) ->
   list_to_binary(
