@@ -6,6 +6,9 @@
   when given the client ID (an atom), or use a partition leader connection
   PID directly. The `{Endpoints, ClientConfig}` form accepts boolean
   shorthand such as `[query_api_versions]`.
+- Report concise broker connection errors without internal kafka_protocol
+  stack traces or request records. Bootstrap errors still identify each
+  endpoint and retain its underlying reason.
 
 ## 4.7.2
 
