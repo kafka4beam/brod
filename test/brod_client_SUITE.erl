@@ -165,7 +165,7 @@ t_no_reachable_endpoint(Config) when is_list(Config) ->
   ClientPid = whereis(Client),
   Mref = erlang:monitor(process, ClientPid),
   Reason = ?WAIT({'DOWN', Mref, process, ClientPid, ReasonX}, ReasonX, 1000),
-  ?assertMatch([{Endpoint, {nxdomain, _Stack}}], Reason).
+  ?assertEqual([{Endpoint, nxdomain}], Reason).
 
 t_call_bad_client_id(Config) when is_list(Config) ->
   %% call a bad client ID

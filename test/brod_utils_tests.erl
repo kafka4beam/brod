@@ -250,6 +250,174 @@ message_set(Offset) ->
     kpro:encode_batch(1, [#{key => <<>>, value => <<"v">>}], no_compression),
   <<Offset:64, Rest/binary>>.
 
+brod_client_clean_connect_error_test_() ->
+  [ {"metadata connect refused omits stacktrace",
+     fun() ->
+       Port = unused_local_port(),
+       Endpoint = {"127.0.0.1", Port},
+       {Pid, Mref} = start_monitored_client([Endpoint], brod_clean_err_refused),
+       Reason = await_down(Pid, Mref),
+       ?assertEqual([{Endpoint, econnrefused}], Reason)
+     end}
+  , {"metadata api_versions close omits kpro_req and stacktrace",
+     fun() ->
+       with_closing_listener(
+         fun(Port) ->
+           Endpoint = {"127.0.0.1", Port},
+           {Pid, Mref} = start_monitored_client([Endpoint], brod_clean_err_closed),
+           Reason = await_down(Pid, Mref),
+           ?assertEqual([{Endpoint, {api_versions, closed}}], Reason)
+         end)
+     end}
+  , {"payload get_connection error omits stacktrace across cooldown",
+     fun() ->
+       with_silent_listener(
+         fun(MetaPort) ->
+           RefusedPort = unused_local_port(),
+           Cfg = [{query_api_versions, false}, {reconnect_cool_down_seconds, 5}],
+           {ok, Pid} = brod_client:start_link([{"127.0.0.1", MetaPort}],
+                                              brod_clean_err_payload, Cfg),
+           try
+             ?assertEqual({error, econnrefused},
+                          brod_client:get_connection(Pid, "127.0.0.1", RefusedPort)),
+             ?assertEqual({error, econnrefused},
+                          brod_client:get_connection(Pid, "127.0.0.1", RefusedPort))
+           after
+             brod_client:stop(Pid)
+           end
+         end)
+     end}
+  , {"get_metadata throw omits stacktrace",
+     fun() ->
+       Port = unused_local_port(),
+       Endpoint = {"127.0.0.1", Port},
+       ?assertThrow({failed_to_connect, [{Endpoint, econnrefused}]},
+                    brod:get_metadata([Endpoint]))
+     end}
+  ].
+
+clean_connect_error_test_() ->
+  Stack = [{kpro_connection, send_and_recv, 4,
+            [{file, "kpro_connection.erl"}, {line, 232}]}],
+  AnonFun = fun() -> ok end,
+  FunStack = [{AnonFun, 0, [{file, "brod_utils_tests.erl"}, {line, 1}]}],
+  LegacyReq = #kpro_req{ref = make_ref(), api = api_versions, vsn = 0, msg = []},
+  [ {"endpoint list with string, binary and ip hosts",
+     fun() ->
+       Input = [ {{"127.0.0.1", 9092}, {econnrefused, Stack}}
+               , {{<<"broker1">>, 9093}, {{api_versions, closed}, Stack}}
+               , {{{127, 0, 0, 1}, 9094}, {{LegacyReq, closed}, FunStack}}
+               ],
+       Expected = [ {{"127.0.0.1", 9092}, econnrefused}
+                  , {{<<"broker1">>, 9093}, {api_versions, closed}}
+                  , {{{127, 0, 0, 1}, 9094}, {api_versions, closed}}
+                  ],
+       ?assertEqual(Expected, brod_utils:clean_connect_error(Input))
+     end}
+  , {"tls and sasl errors",
+     fun() ->
+       TlsErr = {{failed_to_upgrade_to_ssl, closed}, Stack},
+       ?assertEqual({failed_to_upgrade_to_ssl, closed},
+                    brod_utils:clean_connect_error(TlsErr)),
+       SaslErr = {{sasl_auth_error, <<"bad credentials">>}, Stack},
+       ?assertEqual({sasl_auth_error, <<"bad credentials">>},
+                    brod_utils:clean_connect_error(SaslErr)),
+       NestedSasl = {{sasl_auth_error, {closed, Stack}}, Stack},
+       ?assertEqual({sasl_auth_error, closed},
+                    brod_utils:clean_connect_error(NestedSasl))
+     end}
+  , {"client_down wrapper",
+     fun() ->
+       Input = {client_down, [{{"localhost", 9092}, {nxdomain, Stack}}]},
+       ?assertEqual({client_down, [{{"localhost", 9092}, nxdomain}]},
+                    brod_utils:clean_connect_error(Input))
+     end}
+  , {"preserves non-stacktrace errors",
+     fun() ->
+       CoordErr = [{error_code, group_authorization_failed},
+                   {error_msg, <<"acl denied">>}],
+       ?assertEqual(CoordErr, brod_utils:clean_connect_error(CoordErr)),
+       NotStack = {custom_reason, [{a, b, 1, "not_a_location_proplist"}]},
+       ?assertEqual(NotStack, brod_utils:clean_connect_error(NotStack)),
+       Improper = [{{"localhost", 9092}, {closed, Stack}} | tail],
+       ?assertEqual(Improper, brod_utils:clean_connect_error(Improper))
+     end}
+  ].
+
+start_monitored_client(Endpoints, ClientId) ->
+  OldTrap = process_flag(trap_exit, true),
+  try
+    {ok, Pid} = brod_client:start_link(Endpoints, ClientId, []),
+    Mref = erlang:monitor(process, Pid),
+    unlink(Pid),
+    drain_client_exit(Pid),
+    {Pid, Mref}
+  after
+    process_flag(trap_exit, OldTrap)
+  end.
+
+drain_client_exit(Pid) ->
+  receive
+    {'EXIT', Pid, _} -> ok
+  after 0 ->
+    ok
+  end.
+
+await_down(Pid, Mref) ->
+  receive
+    {'DOWN', Mref, process, Pid, Reason} -> Reason
+  after 2000 ->
+    error(client_did_not_terminate)
+  end.
+
+unused_local_port() ->
+  {ok, LSock} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
+  {ok, Port} = inet:port(LSock),
+  ok = gen_tcp:close(LSock),
+  Port.
+
+with_closing_listener(Fun) ->
+  {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+  {ok, Port} = inet:port(LSock),
+  Acceptor = spawn_link(
+               fun() ->
+                 case gen_tcp:accept(LSock, 2000) of
+                   {ok, Sock} ->
+                     _ = gen_tcp:recv(Sock, 0, 1000),
+                     ok = gen_tcp:close(Sock);
+                   {error, _} ->
+                     ok
+                 end
+               end),
+  try
+    Fun(Port)
+  after
+    unlink(Acceptor),
+    exit(Acceptor, kill),
+    gen_tcp:close(LSock)
+  end.
+
+with_silent_listener(Fun) ->
+  {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+  {ok, Port} = inet:port(LSock),
+  Holder = spawn_link(
+             fun() ->
+               case gen_tcp:accept(LSock, 2000) of
+                 {ok, Sock} ->
+                   receive stop -> gen_tcp:close(Sock) end;
+                 {error, _} ->
+                   ok
+               end
+             end),
+  try
+    Fun(Port)
+  after
+    Holder ! stop,
+    unlink(Holder),
+    exit(Holder, kill),
+    gen_tcp:close(LSock)
+  end.
+
 %%%_* Emacs ====================================================================
 %%% Local Variables:
 %%% allout-layout: t

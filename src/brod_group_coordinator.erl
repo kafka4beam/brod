@@ -584,7 +584,11 @@ discover_coordinator(#state{ client     = Client
       is_pid(Connection0) andalso kpro:close_connection(Connection0),
       ClientId = make_group_connection_client_id(),
       ConnConfig = ConnConfig0#{client_id => ClientId},
-      Connection = ?ESCALATE(kpro:connect(Endpoint, ConnConfig)),
+      Connection =
+        case kpro:connect(Endpoint, ConnConfig) of
+          {ok, ConnPid} -> ConnPid;
+          {error, Reason} -> throw(brod_utils:clean_connect_error(Reason))
+        end,
       {ok, update_static_membership(State, Connection)}
   end.
 

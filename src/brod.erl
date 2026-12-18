@@ -1374,10 +1374,14 @@ fetch(Hosts, Topic, Partition, Offset,
 
 %% @doc Connect partition leader.
 -spec connect_leader([endpoint()], topic(), partition(),
-                     conn_config()) -> {ok, pid()}.
+                     conn_config()) -> {ok, pid()} | {error, any()}.
 connect_leader(Hosts, Topic, Partition, ConnConfig) ->
   KproOptions = brod_utils:kpro_connection_options(ConnConfig),
-  kpro:connect_partition_leader(Hosts, ConnConfig, Topic, Partition, KproOptions).
+  case kpro:connect_partition_leader(Hosts, ConnConfig, Topic, Partition,
+                                     KproOptions) of
+    {ok, Pid} -> {ok, Pid};
+    {error, Reason} -> {error, brod_utils:clean_connect_error(Reason)}
+  end.
 
 %% @doc List ALL consumer groups in the given kafka cluster.
 %%
@@ -1419,7 +1423,10 @@ describe_groups(CoordinatorEndpoint, ConnCfg, IDs) ->
 connect_group_coordinator(BootstrapEndpoints, ConnCfg, GroupId) ->
   KproOptions = brod_utils:kpro_connection_options(ConnCfg),
   Args = maps:merge(KproOptions, #{type => group, id => GroupId}),
-  kpro:connect_coordinator(BootstrapEndpoints, ConnCfg, Args).
+  case kpro:connect_coordinator(BootstrapEndpoints, ConnCfg, Args) of
+    {ok, Pid} -> {ok, Pid};
+    {error, Reason} -> {error, brod_utils:clean_connect_error(Reason)}
+  end.
 
 %% @doc Fetch committed offsets for ALL topics in the given consumer group.
 %%

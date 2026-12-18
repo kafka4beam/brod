@@ -23,6 +23,7 @@
         , assert_topics/1
         , assert_topic/1
         , bytes/1
+        , clean_connect_error/1
         , describe_groups/3
         , create_topics/3
         , create_topics/4
@@ -454,7 +455,7 @@ fetch_committed_offsets(Client, GroupId, Topics) ->
           kpro:close_connection(Conn),
           Rsp;
         {error, Reason} ->
-          {error, Reason}
+          {error, clean_connect_error(Reason)}
       end;
     {error, Reason} ->
       {error, Reason}
@@ -885,12 +886,17 @@ with_conn({ok, Pid}, Fun) ->
     kpro:close_connection(Pid)
   end;
 with_conn({error, Reason}, _Fun) ->
-  {error, Reason}.
+  {error, clean_connect_error(Reason)}.
 
 with_conn(Endpoints, ConnCfg, Fun) when is_list(ConnCfg) ->
   with_conn(Endpoints, maps:from_list(ConnCfg), Fun);
 with_conn(Endpoints, ConnCfg, Fun) ->
-  kpro_brokers:with_connection(Endpoints, ConnCfg, Fun).
+  try
+    kpro_brokers:with_connection(Endpoints, ConnCfg, Fun)
+  catch
+    throw : {failed_to_connect, Reasons} ->
+      erlang:throw({failed_to_connect, clean_connect_error(Reasons)})
+  end.
 
 parse(produce, _Vsn,  Msg) ->
   kpro:find(base_offset, get_partition_rsp(Msg));
@@ -1098,6 +1104,64 @@ collect_pmap_results(Parent, [Seq | SeqL], Acc) ->
     {Seq, Result} ->
       collect_pmap_results(Parent, SeqL, [Result | Acc])
   end.
+
+%% @doc Strip kpro stacktraces and request records from connection error terms.
+-spec clean_connect_error(term()) -> term().
+clean_connect_error({client_down, Reason}) ->
+  {client_down, clean_connect_error(Reason)};
+clean_connect_error([_ | _] = Errors) ->
+  clean_endpoint_errors(Errors, [], Errors);
+clean_connect_error(Error) ->
+  clean_single_error(Error).
+
+clean_endpoint_errors([], Acc, _Original) ->
+  lists:reverse(Acc);
+clean_endpoint_errors([{{_Host, Port} = Endpoint, Err} | Rest], Acc, Original)
+  when is_integer(Port) ->
+  Cleaned = {Endpoint, clean_single_error(Err)},
+  clean_endpoint_errors(Rest, [Cleaned | Acc], Original);
+clean_endpoint_errors(_Other, _Acc, Original) ->
+  Original.
+
+clean_single_error({Reason, Stack}) ->
+  case is_stacktrace(Stack) of
+    true  -> clean_kpro_reason(Reason);
+    false -> {clean_kpro_reason(Reason), Stack}
+  end;
+clean_single_error(Reason) ->
+  clean_kpro_reason(Reason).
+
+clean_kpro_reason({#kpro_req{api = API}, Reason}) ->
+  {API, clean_single_error(Reason)};
+clean_kpro_reason({sasl_auth_error, Reason}) ->
+  {sasl_auth_error, clean_single_error(Reason)};
+clean_kpro_reason(Reason) ->
+  Reason.
+
+is_stacktrace([_ | _] = Stack) ->
+  is_stack_list(Stack);
+is_stacktrace(_) ->
+  false.
+
+is_stack_list([]) ->
+  true;
+is_stack_list([{Mod, Fun, ArityOrArgs, Loc} | Rest])
+  when is_atom(Mod), is_atom(Fun),
+       (is_integer(ArityOrArgs) orelse is_list(ArityOrArgs)) ->
+  is_location(Loc) andalso is_stack_list(Rest);
+is_stack_list([{Fun, ArityOrArgs, Loc} | Rest])
+  when is_function(Fun),
+       (is_integer(ArityOrArgs) orelse is_list(ArityOrArgs)) ->
+  is_location(Loc) andalso is_stack_list(Rest);
+is_stack_list(_) ->
+  false.
+
+is_location([]) ->
+  true;
+is_location([{Key, _} | Rest]) when is_atom(Key) ->
+  is_location(Rest);
+is_location(_) ->
+  false.
 
 %%%_* Emacs ====================================================================
 %%% Local Variables:
