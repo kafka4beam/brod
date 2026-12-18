@@ -709,7 +709,7 @@ ensure_metadata_connection(#state{ bootstrap_endpoints = Endpoints
   ConnConfig = conn_config(State),
   Pid = case kpro:connect_any(Endpoints, ConnConfig) of
           {ok, PidX} -> PidX;
-          {error, Reason} -> erlang:exit(Reason)
+          {error, Reason} -> erlang:exit(brod_utils:clean_connect_error(Reason))
         end,
   State#state{meta_conn = Pid};
 ensure_metadata_connection(State) ->
@@ -860,7 +860,10 @@ connect(#state{ client_id = ClientId
 
 do_connect(Endpoint, State) ->
   ConnConfig = conn_config(State),
-  kpro:connect(Endpoint, ConnConfig).
+  case kpro:connect(Endpoint, ConnConfig) of
+    {ok, Pid} -> {ok, Pid};
+    {error, Reason} -> {error, brod_utils:clean_connect_error(Reason)}
+  end.
 
 %% Handle connection pid EXIT event, for payload sockets keep the timestamp,
 %% but do not restart yet. Payload connection will be re-established when a

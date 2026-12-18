@@ -953,7 +953,7 @@ maybe_init_connection(
                           },
       {ok, State};
     {error, Reason} ->
-      {{error, {connect_leader, Reason}}, State0}
+      {{error, {connect_leader, brod_utils:clean_connect_error(Reason)}}, State0}
   end;
 maybe_init_connection(State) ->
   {ok, State}.
