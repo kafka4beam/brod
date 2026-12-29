@@ -6,6 +6,18 @@
   when given the client ID (an atom), or use a partition leader connection
   PID directly. The `{Endpoints, ClientConfig}` form accepts boolean
   shorthand such as `[query_api_versions]`.
+- Pin `kafka_protocol-4.4.0` (previous version 4.3.10). This brings:
+  - The client software name and version are sent to brokers in `ApiVersions` v3
+    (KIP-511), so that they show in broker metrics. They default to
+    `erlang-kafka-protocol` and the version of `kafka_protocol`, and can be set with
+    the client config `client_software_name` and `client_software_version`.
+    A broker that does not support v3 is queried again with v0.
+  - `query_api_versions` can also be an `ApiVersions` version number from 0 to 3.
+  - Connection setup errors report `{Reason, Stage}` instead of `{Reason, Stacktrace}`
+    (4.3.12). For example, a client that cannot reach any bootstrap endpoint exits with
+    `[{Endpoint, {nxdomain, connect}}]`.
+  - Exit with `{shutdown, {sasl_reauthentication_failed, {API, closed}}}` instead of
+    crashing when the broker closes the socket during SASL reauthentication (4.3.11).
 
 ## 4.7.2
 
