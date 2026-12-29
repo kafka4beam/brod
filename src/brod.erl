@@ -428,10 +428,21 @@ start_client(BootstrapEndpoints, ClientId) ->
 %%     Must be set to false to work with kafka versions prior to 0.10,
 %%     When set to `true', at connection start, brod will send a query request
 %%     to get the broker supported API version ranges.
+%%     The query is sent as `ApiVersions' v3, which carries the client software
+%%     name and version; a broker that does not support v3 is queried again with v0.
+%%     It can also be an `ApiVersions' version number from 0 to 3: then only that
+%%     version is sent, and any error fails the connection.
 %%     When set to 'false', brod will always use the lowest supported API version
 %%     when sending requests to kafka.
 %%     Supported API version ranges can be found in:
 %%     `brod_kafka_apis:supported_versions/1'</li>
+%%
+%%   <li>`client_software_name' and `client_software_version' (optional,
+%%     default=`erlang-kafka-protocol' and the version of `kafka_protocol')
+%%
+%%     The client software name and version that brokers report, e.g. in their
+%%     `connections' metric. They may contain only letters, digits, `-' and `.',
+%%     and must start and end with a letter or digit.</li>
 %%
 %%   <li>`extra_sock_opts' (optional, default=[])
 %%
